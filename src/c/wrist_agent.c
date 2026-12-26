@@ -1,4 +1,5 @@
 #include <pebble.h>
+#include "pcm_player.h"
 
 // ---------------------------------------------------------------------------
 // AppMessage key constants (must match appinfo.json appKeys)
@@ -10,6 +11,19 @@
 #define KEY_TIMER_SET       4
 #define KEY_TIMER_LABEL     5
 #define KEY_STOPWATCH_START 6
+// 回答の読み上げ（ADR-036）
+#define KEY_SPEAK           7   // watch -> phone: SpeakerPcmFormat。最新の回答の音声を求める
+#define KEY_PCM_CHUNK_MAX   8   // watch -> phone: 1 メッセージに載せる PCM の上限バイト
+#define KEY_PCM_CREDIT      9   // watch -> phone: 追加で送ってよいバイト数
+#define KEY_PCM_TOTAL       10  // phone -> watch: これから送る PCM のバイト数
+#define KEY_PCM_CHUNK       11  // phone -> watch: PCM のバイト列
+#define KEY_PCM_END         12  // phone -> watch: 送り終わり（音声が取れなかったときも送る）
+
+#define SPEAK_FORMAT        SpeakerPcmFormat_16kHz_8bit
+#define SPEAK_VOLUME        50
+#define INBOX_SIZE_MAX      8192  // PCM を載せるため（ADR-036 で ADR-004 の 512 を上書き）
+#define OUTBOX_SIZE_MAX     512
+#define PCM_DICT_OVERHEAD   64
 
 // ---------------------------------------------------------------------------
 // Buffer sizes
@@ -218,6 +232,7 @@ static bool      s_pending_weather = false;
 // Forward declarations
 // ---------------------------------------------------------------------------
 static void show_screen(Screen screen);
+static void speak_stop(void);
 static void send_query(void);
 static void send_reset_command(void);
 static void refresh_answer_screen(void);
@@ -1101,6 +1116,7 @@ static void answer_down_click(ClickRecognizerRef r, void *ctx) {
 
 static void answer_up_long_click(ClickRecognizerRef r, void *ctx) {
   if (s_hist_view > 0) {
+    speak_stop();
     s_hist_view--;
     refresh_answer_screen();
   }
@@ -1108,6 +1124,7 @@ static void answer_up_long_click(ClickRecognizerRef r, void *ctx) {
 
 static void answer_down_long_click(ClickRecognizerRef r, void *ctx) {
   if (s_hist_view < s_hist_len - 1) {
+    speak_stop();
     s_hist_view++;
     refresh_answer_screen();
   }
@@ -1191,6 +1208,7 @@ static void home_click_config_provider(void *context) {
 // show_screen
 // ---------------------------------------------------------------------------
 static void show_screen(Screen screen) {
+  speak_stop();  // 画面が変わったら読み上げを止める（ADR-036）
   s_current_screen = screen;
   hide_all_screens();
 
@@ -1389,7 +1407,35 @@ static int handle_stopwatch_start(const char *label, bool set_pending_home) {
   return idx;
 }
 
+// ---------------------------------------------------------------------------
+// 回答の読み上げ（ADR-036）
+// iPhone の自作アプリが chibi で作った PCM を、PKJS が
+// 127.0.0.1:50510 から取ってきて AppMessage で送る。届かなければ何も鳴らさない。
+// ---------------------------------------------------------------------------
+static uint32_t s_inbox_size = 512;
+
+static void speak_start(void) {
+  DictionaryIterator *it;
+  if (app_message_outbox_begin(&it) != APP_MSG_OK) return;
+  pcm_player_start_remote(SPEAK_FORMAT);
+  dict_write_int32(it, KEY_SPEAK, (int32_t)SPEAK_FORMAT);
+  dict_write_uint32(it, KEY_PCM_CHUNK_MAX, s_inbox_size - PCM_DICT_OVERHEAD);
+  dict_write_uint32(it, KEY_PCM_CREDIT, pcm_player_initial_credit());
+  if (app_message_outbox_send() != APP_MSG_OK) pcm_player_stop();
+}
+
+static void speak_stop(void) {
+  if (pcm_player_stats()->state == PcmPlayerIdle) return;
+  pcm_player_stop();
+  DictionaryIterator *it;
+  if (app_message_outbox_begin(&it) != APP_MSG_OK) return;  // 届かなくても、次の要求で取り消される
+  dict_write_cstring(it, KEY_COMMAND, "speak_stop");
+  app_message_outbox_send();
+}
+
 static void inbox_received_handler(DictionaryIterator *iter, void *ctx) {
+  if (pcm_player_handle_message(iter)) return;
+
   Tuple *resp_tuple   = dict_find(iter, KEY_RESPONSE);
   Tuple *status_tuple = dict_find(iter, KEY_STATUS);
   Tuple *timer_tuple  = dict_find(iter, KEY_TIMER_SET);
@@ -1422,8 +1468,10 @@ static void inbox_received_handler(DictionaryIterator *iter, void *ctx) {
     } else if (s_pending_weather) {
       s_pending_weather = false;
       show_screen(SCREEN_WEATHER);
+      speak_start();
     } else {
       show_screen(SCREEN_ANSWER);
+      speak_start();
     }
   }
 
@@ -1448,6 +1496,15 @@ static void inbox_received_handler(DictionaryIterator *iter, void *ctx) {
 }
 
 static void outbox_failed_handler(DictionaryIterator *iter, AppMessageResult reason, void *ctx) {
+  // 読み上げのメッセージが落ちても、画面とステータスは変えない（ADR-036）
+  if (pcm_player_handle_outbox_failed(iter)) return;
+  if (dict_find(iter, KEY_SPEAK)) {
+    pcm_player_stop();
+    return;
+  }
+  Tuple *cmd = dict_find(iter, KEY_COMMAND);
+  if (cmd && strcmp(cmd->value->cstring, "speak_stop") == 0) return;
+
   snprintf(s_status_buf, sizeof(s_status_buf), "outbox err %d", (int)reason);
   set_home_status(s_status_buf);
   s_pending_weather = false;
@@ -1679,9 +1736,17 @@ static void init(void) {
   {
     uint32_t inbox  = app_message_inbox_size_maximum();
     uint32_t outbox = app_message_outbox_size_maximum();
-    app_message_open(inbox  < 512 ? inbox  : 512,
-                     outbox < 512 ? outbox : 512);
+    s_inbox_size = inbox < INBOX_SIZE_MAX ? inbox : INBOX_SIZE_MAX;
+    app_message_open(s_inbox_size,
+                     outbox < OUTBOX_SIZE_MAX ? outbox : OUTBOX_SIZE_MAX);
   }
+  pcm_player_init(&(PcmPlayerConfig){
+    .key_total  = KEY_PCM_TOTAL,
+    .key_chunk  = KEY_PCM_CHUNK,
+    .key_end    = KEY_PCM_END,
+    .key_credit = KEY_PCM_CREDIT,
+    .volume     = SPEAK_VOLUME,
+  });
 
 #if defined(PBL_MICROPHONE)
   s_dictation_session = dictation_session_create(QUERY_BUF_SIZE,
@@ -1710,6 +1775,7 @@ static void init(void) {
 }
 
 static void deinit(void) {
+  pcm_player_deinit();
   stop_alarm_vibration();
   tick_timer_service_unsubscribe();
 #if defined(PBL_MICROPHONE)
