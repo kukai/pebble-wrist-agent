@@ -21,7 +21,13 @@
     "KEY_COMMAND": 3,
     "KEY_TIMER_SET": 4,
     "KEY_TIMER_LABEL": 5,
-    "KEY_STOPWATCH_START": 6
+    "KEY_STOPWATCH_START": 6,
+    "KEY_SPEAK": 7,
+    "KEY_PCM_CHUNK_MAX": 8,
+    "KEY_PCM_CREDIT": 9,
+    "KEY_PCM_TOTAL": 10,
+    "KEY_PCM_CHUNK": 11,
+    "KEY_PCM_END": 12
   },
   "resources": {
     "media": [

@@ -11,6 +11,23 @@ var KEY_COMMAND         = 3;
 var KEY_TIMER_SET       = 4;
 var KEY_TIMER_LABEL     = 5;
 var KEY_STOPWATCH_START = 6;
+// 回答の読み上げ（ADR-036）
+var KEY_SPEAK           = 7;
+var KEY_PCM_CHUNK_MAX   = 8;
+var KEY_PCM_CREDIT      = 9;
+var KEY_PCM_TOTAL       = 10;
+var KEY_PCM_CHUNK       = 11;
+var KEY_PCM_END         = 12;
+
+// iPhone の自作アプリの「ウォッチに渡す」サーバー（SPECS.md 12 章）。
+// オフ・未起動なら届かないので、文字だけの表示になる。
+var SPEECH_SERVER = 'http://127.0.0.1:50510';
+
+var ttsClient = require('./tts_client');
+var createSender = require('./pcm_sender').createSender;
+var pcmSender = createSender({ Total: KEY_PCM_TOTAL, Chunk: KEY_PCM_CHUNK, End: KEY_PCM_END });
+var lastAnswer = '';     // ウォッチに最後に送った回答（読み上げる文）
+var speakRequest = 0;    // 要求ごとに増やし、古い応答を捨てる
 
 var conversationHistory = [
   { role: 'system', content: 'You are a helpful assistant on a smartwatch. Answer concisely.' }
@@ -66,8 +83,56 @@ function sendStatus(msg) {
 
 function sendResponse(text) {
   var dict = {};
-  dict[KEY_RESPONSE] = text.substring(0, 500);
+  lastAnswer = text.substring(0, 500);
+  dict[KEY_RESPONSE] = lastAnswer;
   sendWithRetry(dict, 'response');
+}
+
+// ---------------------------------------------------------------------------
+// 回答の読み上げ（ADR-036）
+// ---------------------------------------------------------------------------
+function payloadValue(payload, key, name) {
+  return payload[key] !== undefined ? payload[key] : payload[name];
+}
+
+// 音声が取れなかったときも End を送り、ウォッチの待ち受けを終わらせる
+function endSpeech(reason) {
+  console.log('[WA] speech skipped: ' + reason);
+  pcmSender.cancel();
+  var dict = {};
+  dict[KEY_PCM_END] = 1;
+  Pebble.sendAppMessage(dict);
+}
+
+function handleSpeak(format, chunkMax, credit) {
+  var id = ++speakRequest;
+  if (!lastAnswer) {
+    endSpeech('no answer');
+    return;
+  }
+  ttsClient.fetchSpeech({
+    server: SPEECH_SERVER,
+    text: lastAnswer,
+    format: format
+  }, function(err, bytes, info) {
+    if (id !== speakRequest) return;
+    if (err) {
+      endSpeech(err);
+      return;
+    }
+    console.log('[WA] speech ' + bytes.length + 'B http ' + info.httpMs + 'ms synth ' + (info.synthMs || '?') + 'ms');
+    pcmSender.start(bytes, {
+      chunkMax: chunkMax,
+      credit: credit,
+      onDone: function(stat) { console.log('[WA] speech sent: ' + stat); },
+      onError: function(msg) { endSpeech(msg); }
+    });
+  });
+}
+
+function stopSpeak() {
+  speakRequest++;
+  pcmSender.cancel();
 }
 
 // ===========================================================================
@@ -410,6 +475,18 @@ Pebble.addEventListener('appmessage', function(e) {
 
   var query   = payload[KEY_QUERY]   !== undefined ? payload[KEY_QUERY]   : payload.KEY_QUERY;
   var command = payload[KEY_COMMAND] !== undefined ? payload[KEY_COMMAND] : payload.KEY_COMMAND;
+  var speak   = payloadValue(payload, KEY_SPEAK, 'KEY_SPEAK');
+  var credit  = payloadValue(payload, KEY_PCM_CREDIT, 'KEY_PCM_CREDIT');
+
+  if (speak !== undefined) {
+    handleSpeak(speak, payloadValue(payload, KEY_PCM_CHUNK_MAX, 'KEY_PCM_CHUNK_MAX'), credit);
+  } else if (credit !== undefined) {
+    pcmSender.addCredit(credit);
+  }
+
+  if (command === 'speak_stop') {
+    stopSpeak();
+  }
 
   if (query !== undefined) {
     handleQuery(String(query));

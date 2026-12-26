@@ -3,7 +3,7 @@
 > このファイルは現行仕様のスナップショット。仕様変更時に上書き更新する。
 > 決定の経緯は `docs/adr/ADR.md` を参照。
 
-最終更新: 2026-07-27
+最終更新: 2026-12-27
 
 ---
 
@@ -94,7 +94,10 @@ HOME の「会話履歴」項目からも遷移可能。
 - **SELECT 長押し (700 ms)** — 会話リセット（JS 側コンテキスト含む）→ HOME へ
 - **UP / DOWN 短押し** — スクロール ±30 px
 - **UP 長押し (500 ms)** — 履歴を 1 件前へ
-- **DOWN 長押し (500 ms)** — 履歴を 1 件後へ
+- **DOWN 長押し (500 ms)** — 履歴を 1 件後へ（前後どちらでも読み上げは止まる）
+
+新しい回答が届いて ANSWER を開いたときは、iOS アプリから音声が取れれば読み上げる
+（12 章、ADR-036）。会話履歴から開いたときは読まない。画面を離れると止まる。
 
 ### 3.3b WEATHER（天気専用ビュー）
 
@@ -102,6 +105,7 @@ ANSWER と同じスクロール可能テキスト表示レイヤーを共有す�
 固定「天気」、本文は直近の `get_weather` 応答のみ（Q&A形式ではない）、
 履歴前後移動・会話リセットの長押しはバインドしない単発表示画面
 （ADR-023）。応答は引き続き会話履歴にも保存される（保存範囲は変更なし）。
+ANSWER と同じく、iOS アプリから音声が取れれば読み上げる（12 章）。
 
 - **SELECT / BACK** — HOME へ戻る
 - **UP / DOWN 短押し** — スクロール ±30 px
@@ -242,7 +246,13 @@ SLOT（3.4）のストップウォッチ画面で DOWN を押すと開く。ANSW
   "KEY_COMMAND":         3,
   "KEY_TIMER_SET":       4,
   "KEY_TIMER_LABEL":     5,
-  "KEY_STOPWATCH_START": 6
+  "KEY_STOPWATCH_START": 6,
+  "KEY_SPEAK":           7,
+  "KEY_PCM_CHUNK_MAX":   8,
+  "KEY_PCM_CREDIT":      9,
+  "KEY_PCM_TOTAL":       10,
+  "KEY_PCM_CHUNK":       11,
+  "KEY_PCM_END":         12
 }
 ```
 
@@ -262,6 +272,17 @@ Phone → Watch: { KEY_TIMER_SET: <秒数:int>, KEY_TIMER_LABEL: "<ラベル|空
 Phone → Watch: { KEY_STOPWATCH_START: 1, KEY_TIMER_LABEL: "<ラベル|空文字>" }
 ```
 
+読み上げ（12 章）:
+
+```
+Watch → Phone: { KEY_SPEAK: <SpeakerPcmFormat>, KEY_PCM_CHUNK_MAX: <bytes>, KEY_PCM_CREDIT: <bytes> }
+Phone → Watch: { KEY_PCM_TOTAL: <bytes> }
+Phone → Watch: { KEY_PCM_CHUNK: <byte array> } × n   （クレジットの範囲で 1 件ずつ）
+Watch → Phone: { KEY_PCM_CREDIT: <bytes> }          （リングバッファが空いた分）
+Phone → Watch: { KEY_PCM_END: 1 }                   （音声が取れなかったときはこれだけ）
+Watch → Phone: { KEY_COMMAND: "speak_stop" }        （画面を離れたとき）
+```
+
 タイマー/SW メッセージは LLM の function call 実行時にウォッチ応答（KEY_RESPONSE）
 より先に送信される。ウォッチはこれを受けてスロット作成・Wakeup 予約を行い、
 直後の KEY_RESPONSE 受信時は ANSWER でなく HOME に戻る（応答は履歴に保存）。
@@ -270,7 +291,7 @@ Phone → Watch: { KEY_STOPWATCH_START: 1, KEY_TIMER_LABEL: "<ラベル|空文�
 
 | 種別             | サイズ |
 |------------------|--------|
-| AppMessage inbox | min(max, 512) bytes |
+| AppMessage inbox | min(max, 8192) bytes（PCM を載せるため、ADR-036） |
 | AppMessage outbox| min(max, 512) bytes |
 | C クエリバッファ | 512 bytes |
 | C レスポンスバッファ | 512 bytes |
@@ -433,3 +454,18 @@ UUID 変更後は設定 UI からキーを再入力すること（ADR-012 参照
 `appinfo.json` の `resources.media` に登録し、Pebble のビルドパイプラインが
 `RESOURCE_ID_<name>` マクロを自動生成する。`gbitmap_create_with_resource()`
 で読み込み、`window_unload` で `gbitmap_destroy()` する。
+
+## 12. 回答の読み上げ（ADR-036）
+
+- 音声合成は iPhone の自作アプリ（別リポジトリ、chibi-tts）が行う。オン・オフはそのアプリの
+  「ウォッチに渡す」スイッチ。アプリが前面にある間だけ合成する。
+- HTTP の取り決め（ループバックのみ、GET、認証なし）:
+  - `GET http://127.0.0.1:50510/v1/watch-tts?format=<s8_8k|s8_16k|s16_8k|s16_16k>&text=<UTF-8, ≤500文字>`
+  - 200: ヘッダーなしの生 PCM（モノラル、符号付き、16 bit はリトルエンディアン）。
+    `X-Synth-Ms`・`X-Convert-Ms` は合成・変換にかかったミリ秒
+  - 400: パラメーターの誤り、404: パスの誤り、503: アプリが裏にある・読み上げ中・chibi が使えない、500: 失敗
+- PKJS（`src/pkjs/tts_client.js`・`pcm_sender.js`）が取ってきて、クレジット制御つきで送る。
+- ウォッチ（`src/c/pcm_player.c`）は 32 KB のリングバッファに受け、1 秒ためてから
+  `speaker_stream_*` で鳴らす。形式 16 kHz・8 bit・モノラル、音量 50（本体設定との積）。
+- 取れないとき（アプリ未起動・スイッチがオフ・裏にある・失敗）は鳴らさず、文字だけ。
+- 画面が変わるか、ANSWER で履歴を前後に移ると止まる。
