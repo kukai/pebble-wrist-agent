@@ -96,8 +96,8 @@ HOME の「会話履歴」項目からも遷移可能。
 - **UP 長押し (500 ms)** — 履歴を 1 件前へ
 - **DOWN 長押し (500 ms)** — 履歴を 1 件後へ（前後どちらでも読み上げは止まる）
 
-新しい回答が届いて ANSWER を開いたときは、iOS アプリから音声が取れれば読み上げる
-（12 章、ADR-036）。会話履歴から開いたときは読まない。画面を離れると止まる。
+新しい回答が届いて ANSWER を開いたときは、読み上げがオンなら PKJS の chibi-tts で読み上げる
+（12 章、ADR-036・ADR-037）。会話履歴から開いたときは読まない。画面を離れると止まる。
 
 ### 3.3b WEATHER（天気専用ビュー）
 
@@ -105,7 +105,7 @@ ANSWER と同じスクロール可能テキスト表示レイヤーを共有す�
 固定「天気」、本文は直近の `get_weather` 応答のみ（Q&A形式ではない）、
 履歴前後移動・会話リセットの長押しはバインドしない単発表示画面
 （ADR-023）。応答は引き続き会話履歴にも保存される（保存範囲は変更なし）。
-ANSWER と同じく、iOS アプリから音声が取れれば読み上げる（12 章）。
+ANSWER と同じく、読み上げがオンなら読み上げる（12 章）。
 
 - **SELECT / BACK** — HOME へ戻る
 - **UP / DOWN 短押し** — スクロール ±30 px
@@ -276,10 +276,10 @@ Phone → Watch: { KEY_STOPWATCH_START: 1, KEY_TIMER_LABEL: "<ラベル|空文�
 
 ```
 Watch → Phone: { KEY_SPEAK: <SpeakerPcmFormat>, KEY_PCM_CHUNK_MAX: <bytes>, KEY_PCM_CREDIT: <bytes> }
-Phone → Watch: { KEY_PCM_TOTAL: <bytes> }
+Phone → Watch: { KEY_PCM_TOTAL: <bytes> }           （開始の合図。値は 1 文目の長さで、統計にだけ使う）
 Phone → Watch: { KEY_PCM_CHUNK: <byte array> } × n   （クレジットの範囲で 1 件ずつ）
 Watch → Phone: { KEY_PCM_CREDIT: <bytes> }          （リングバッファが空いた分）
-Phone → Watch: { KEY_PCM_END: 1 }                   （音声が取れなかったときはこれだけ）
+Phone → Watch: { KEY_PCM_END: 1 }                   （全文を送り終えたとき。音声を作れなかったときはこれだけ）
 Watch → Phone: { KEY_COMMAND: "speak_stop" }        （画面を離れたとき）
 ```
 
@@ -431,9 +431,12 @@ UUID 変更後は設定 UI からキーを再入力すること（ADR-012 参照
 
 - ホスト: `https://kukai.github.io/pebble-wrist-agent/config/`
 - URL パラメータ:
-  - `?v=N` — キャッシュバスト用バージョン番号（現在 v=7）
+  - `?v=N` — キャッシュバスト用バージョン番号（現在 v=8）
   - `&return_to=pebblejs://close` — 保存後のリダイレクト先
   - `&current=<masked>` — 設定済みキーのマスク表示用
+  - `&speak=1|0` — 「回答を読み上げる」の現在値（12 章）
+- 戻り値（`#` 以降の JSON）: `{ "apiKey"?: "...", "speak": true|false }`。キーが設定済みなら
+  空欄のまま保存でき、そのときは `speak` だけを返す。`{ "cancelled": true }` は変更なし。
 
 ## 10. ビルドターゲット
 
@@ -455,17 +458,24 @@ UUID 変更後は設定 UI からキーを再入力すること（ADR-012 参照
 `RESOURCE_ID_<name>` マクロを自動生成する。`gbitmap_create_with_resource()`
 で読み込み、`window_unload` で `gbitmap_destroy()` する。
 
-## 12. 回答の読み上げ（ADR-036）
+## 12. 回答の読み上げ（ADR-036・ADR-037）
 
-- 音声合成は iPhone の自作アプリ（別リポジトリ、chibi-tts）が行う。オン・オフはそのアプリの
-  「ウォッチに渡す」スイッチ。アプリが前面にある間だけ合成する。
-- HTTP の取り決め（ループバックのみ、GET、認証なし）:
-  - `GET http://127.0.0.1:50510/v1/watch-tts?format=<s8_8k|s8_16k|s16_8k|s16_16k>&text=<UTF-8, ≤500文字>`
-  - 200: ヘッダーなしの生 PCM（モノラル、符号付き、16 bit はリトルエンディアン）。
-    `X-Synth-Ms`・`X-Convert-Ms` は合成・変換にかかったミリ秒
-  - 400: パラメーターの誤り、404: パスの誤り、503: アプリが裏にある・読み上げ中・chibi が使えない、500: 失敗
-- PKJS（`src/pkjs/tts_client.js`・`pcm_sender.js`）が取ってきて、クレジット制御つきで送る。
+- 音声合成は PKJS の中で chibi-tts（chibi-runtime 0.3.0、WebAssembly、声 yamato）が行う。
+  iPhone の Pebble Core（JIT なし）で、2.8 秒の声を 1.2 秒で合成（2026-12-27 実機）。
+- オン・オフは設定 Web UI の「回答を読み上げる」（9 章）。PKJS の localStorage `speak_enabled`
+  に `'1'`/`'0'` で保存し、未設定はオン。
+- モデル（約 10 MB、Hugging Face のリビジョン固定 URL）は、初回にダウンロードして localStorage に
+  保存する（キー `chibi_model_*`、base64 で約 13.2 MB）。次からは保存分を読む。
+  通信エラーは 3 回までやり直す。保存できなければ次の起動で再ダウンロード。
+- PKJS の `ready` から 3 秒後にモデルを用意する（オンのときだけ）。用意できる前に読み上げの
+  要求が来たら、用意を待ってから話す。
+- 回答（≤500 文字）から Markdown 記号・URL・行頭の箇条書き記号を除き、文末（。！？!?、改行）で
+  区切る。40 文字を超える文は読点・空白で切る。1 文目ができたら送り始め、残りは 1 文ずつ
+  合成して後ろにつなげる（合成中は JS が止まるため、文の間で送信が進む）。
+- 実装: `src/pkjs/chibi_tts.js`（モデル・合成）、`src/pkjs/chibi_bundle.js`（chibi-runtime を
+  文字列で同梱、`tools/chibi/gen_bundle.py` で生成、Apache-2.0）、`src/pkjs/pcm_sender.js`
+  （`stream`/`append`/`end` で文ごとに送る）。
 - ウォッチ（`src/c/pcm_player.c`）は 32 KB のリングバッファに受け、1 秒ためてから
   `speaker_stream_*` で鳴らす。形式 16 kHz・8 bit・モノラル、音量 50（本体設定との積）。
-- 取れないとき（アプリ未起動・スイッチがオフ・裏にある・失敗）は鳴らさず、文字だけ。
+- オフ・モデルが用意できない・合成に失敗したときは `KEY_PCM_END` だけを送り、鳴らさず文字だけ。
 - 画面が変わるか、ANSWER で履歴を前後に移ると止まる。

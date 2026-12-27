@@ -19,11 +19,10 @@ var KEY_PCM_TOTAL       = 10;
 var KEY_PCM_CHUNK       = 11;
 var KEY_PCM_END         = 12;
 
-// iPhone の自作アプリの「ウォッチに渡す」サーバー（SPECS.md 12 章）。
-// オフ・未起動なら届かないので、文字だけの表示になる。
-var SPEECH_SERVER = 'http://127.0.0.1:50510';
+// 音声合成は PKJS の中の chibi-tts（ADR-037、SPECS.md 12 章）。オン・オフは設定ページ（既定はオン）。
+var SPEAK_SETTING = 'speak_enabled';  // '0' ならオフ。未設定はオン
 
-var ttsClient = require('./tts_client');
+var chibiTts = require('./chibi_tts');
 var createSender = require('./pcm_sender').createSender;
 var pcmSender = createSender({ Total: KEY_PCM_TOTAL, Chunk: KEY_PCM_CHUNK, End: KEY_PCM_END });
 var lastAnswer = '';     // ウォッチに最後に送った回答（読み上げる文）
@@ -104,29 +103,66 @@ function endSpeech(reason) {
   Pebble.sendAppMessage(dict);
 }
 
+function speakEnabled() {
+  return localStorage.getItem(SPEAK_SETTING) !== '0';
+}
+
+// 文ごとに合成し、1 文目ができたら送り始める。合成中は JS が止まるので、1 文ずつ setTimeout で区切り、
+// その合間に送信とクレジットの処理が進むようにする。
+function speakPieces(id, pieces, format, chunkMax, credit) {
+  var index = 0;
+  function next() {
+    if (id !== speakRequest) return;
+    if (index >= pieces.length) {
+      pcmSender.end();
+      return;
+    }
+    var pcm = null;
+    try {
+      pcm = chibiTts.synth(pieces[index], format);
+    } catch (e) {
+      console.log('[WA] synth failed: ' + e);
+    }
+    if (id !== speakRequest) return;
+    if (index === 0) {
+      if (!pcm || !pcm.length) {
+        endSpeech('synth failed');
+        return;
+      }
+      pcmSender.stream(pcm, {
+        chunkMax: chunkMax,
+        credit: credit,
+        onDone: function(stat) { console.log('[WA] speech sent: ' + stat); },
+        onError: function(msg) { endSpeech(msg); }
+      });
+    } else if (pcm && pcm.length) {
+      pcmSender.append(pcm);
+    }
+    index++;
+    setTimeout(next, 0);
+  }
+  next();
+}
+
 function handleSpeak(format, chunkMax, credit) {
   var id = ++speakRequest;
-  if (!lastAnswer) {
+  if (!speakEnabled()) {
+    endSpeech('off');
+    return;
+  }
+  var pieces = chibiTts.sentences(lastAnswer || '');
+  if (!pieces.length) {
     endSpeech('no answer');
     return;
   }
-  ttsClient.fetchSpeech({
-    server: SPEECH_SERVER,
-    text: lastAnswer,
-    format: format
-  }, function(err, bytes, info) {
+  // 初回はモデルの準備（保存があれば読み込み、なければダウンロード）を待ってから話す
+  chibiTts.prepare(function(err) {
     if (id !== speakRequest) return;
     if (err) {
       endSpeech(err);
       return;
     }
-    console.log('[WA] speech ' + bytes.length + 'B http ' + info.httpMs + 'ms synth ' + (info.synthMs || '?') + 'ms');
-    pcmSender.start(bytes, {
-      chunkMax: chunkMax,
-      credit: credit,
-      onDone: function(stat) { console.log('[WA] speech sent: ' + stat); },
-      onError: function(msg) { endSpeech(msg); }
-    });
+    speakPieces(id, pieces, format, chunkMax, credit);
   });
 }
 
@@ -467,6 +503,10 @@ function handleQuery(text) {
 Pebble.addEventListener('ready', function() {
   var stored = localStorage.getItem('openai_api_key');
   console.log('[WA] ready. ls_key=' + (stored ? stored.substring(0, 7) + '...(len=' + stored.length + ')' : 'null'));
+  // 読み上げがオンなら、最初の回答より前にモデルを用意しておく（起動直後の通信と重ならないよう少し待つ）
+  if (speakEnabled()) {
+    setTimeout(function() { chibiTts.prepare(); }, 3000);
+  }
 });
 
 Pebble.addEventListener('appmessage', function(e) {
@@ -506,9 +546,10 @@ Pebble.addEventListener('showConfiguration', function() {
     ? apiKey.substring(0, 7) + '****...' + apiKey.slice(-4)
     : '';
   var url = 'https://kukai.github.io/pebble-wrist-agent/config/' +
-            '?v=7' +
+            '?v=8' +
             '&return_to=' + encodeURIComponent('pebblejs://close') +
-            '&current=' + encodeURIComponent(masked);
+            '&current=' + encodeURIComponent(masked) +
+            '&speak=' + (speakEnabled() ? '1' : '0');
   console.log('[WA] openURL called');
   Pebble.openURL(url);
 });
@@ -522,6 +563,11 @@ Pebble.addEventListener('webviewclosed', function(e) {
     console.log('[WA] webviewclosed raw len=' + raw.length + ' prefix=' + raw.substring(0, 20));
     var config = JSON.parse(decodeURIComponent(raw));
     if (config.cancelled) { console.log('[WA] cancelled'); return; }
+    if (config.speak !== undefined) {
+      localStorage.setItem(SPEAK_SETTING, config.speak ? '1' : '0');
+      console.log('[WA] speak ' + (config.speak ? 'on' : 'off'));
+      if (config.speak) chibiTts.prepare();
+    }
     if (config.apiKey) {
       console.log('[WA] writing key prefix=' + config.apiKey.substring(0, 7));
       localStorage.setItem('openai_api_key', config.apiKey);
