@@ -1210,8 +1210,8 @@ static void settings_back_click(ClickRecognizerRef r, void *ctx) {
 static void settings_click_config(void *ctx) {
   window_single_click_subscribe(BUTTON_ID_SELECT, settings_select_click);
   window_single_click_subscribe(BUTTON_ID_BACK, settings_back_click);
-  window_single_click_repeating_subscribe(BUTTON_ID_UP, 300, settings_up_click);
-  window_single_click_repeating_subscribe(BUTTON_ID_DOWN, 300, settings_down_click);
+  window_single_repeating_click_subscribe(BUTTON_ID_UP, 300, settings_up_click);
+  window_single_repeating_click_subscribe(BUTTON_ID_DOWN, 300, settings_down_click);
 }
 
 static void refresh_settings_screen(void) {
