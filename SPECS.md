@@ -41,8 +41,8 @@
 ### 3.1 HOME（MenuLayer ダッシュボード）
 
 タイトルバー（"WristAgent"）と下部ステータス行（エラー・通知表示用）の間に
-MenuLayer を配置した**単一セクション・固定 5 行**構成（`s_home_rows[]`）。
-「話す」「天気」「タイマー」「ストップウォッチ」「会話履歴」はすべて同列の
+MenuLayer を配置した**単一セクション・固定 6 行**構成（`s_home_rows[]`）。
+「話す」「天気」「タイマー」「ストップウォッチ」「会話履歴」「設定」はすべて同列の
 固定行として並び、タイマー/SW もインスタンスの有無にかかわらず**常に1行の
 まま存在する**（ADR-021。旧 S1/S2/S3 の 3 セクション構成、および S2 の
 インスタンス数だけ行が増減する設計から変更）。タイマー・SW とも同時に保持
@@ -55,6 +55,7 @@ MenuLayer を配置した**単一セクション・固定 5 行**構成（`s_hom
 | 3 | タイマー | なし | 未設定なら "未設定"。設定済みなら残り時間 `MM:SS`（1h以上は`H:MM:SS`）+ ラベル（あれば） |
 | 4 | ストップウォッチ | なし | タイマーと同様（経過時間、Lap があれば "Lap MM:SS" も付記） |
 | 5 | 会話履歴 | なし | なし |
+| 6 | 設定 | なし | "音量 50"（読み上げの音量、ADR-038） |
 
 - HOME 表示のたびに「話す」（行0）を初期選択行に設定し、Select 即押しで
   音声入力へ（起動感を維持）。
@@ -75,6 +76,7 @@ MenuLayer を配置した**単一セクション・固定 5 行**構成（`s_hom
   （ラベルなし）し、開始後はその SW の専用ビュー SLOT（3.4）をそのまま開く。
   設定済みならその SLOT（3.4）を開く。
 - 「会話履歴」Select で ANSWER 画面へ（履歴 0 件時はステータス行に「履歴なし」）。
+- 「設定」Select で SETTINGS 画面（3.7）へ。
 
 ボタン操作:
 - **UP / DOWN** — メニュー行移動（循環）
@@ -90,14 +92,18 @@ MenuLayer を配置した**単一セクション・固定 5 行**構成（`s_hom
 Q&A ペアをスクロール表示。タイトルバーに "現在位置/総件数" を表示。
 HOME の「会話履歴」項目からも遷移可能。
 
-- **SELECT / BACK** — HOME へ戻る
+- **SELECT** — 表示中の回答を読み上げる。読み上げ中（準備中を含む）なら止める（ADR-038）
+- **BACK** — HOME へ戻る
 - **SELECT 長押し (700 ms)** — 会話リセット（JS 側コンテキスト含む）→ HOME へ
 - **UP / DOWN 短押し** — スクロール ±30 px
 - **UP 長押し (500 ms)** — 履歴を 1 件前へ
 - **DOWN 長押し (500 ms)** — 履歴を 1 件後へ（前後どちらでも読み上げは止まる）
 
 新しい回答が届いて ANSWER を開いたときは、読み上げがオンなら PKJS の chibi-tts で読み上げる
-（12 章、ADR-036・ADR-037）。会話履歴から開いたときは読まない。画面を離れると止まる。
+（12 章、ADR-036・ADR-037）。会話履歴から開いたときは自動では読まず、SELECT で読む。画面を離れると止まる。
+下部のヒントは読み上げの状態を出す: 止まっているとき「SEL:読む UP/DN長:前後」、
+「準備中…」（モデルの用意待ち）、「合成中…」、「読み上げ中」、「消音中(本体設定)」、
+「スピーカーを開けず」、「読み上げオフ(設定)」、「読めず:<理由>」（`download`・`load`・`synth`・`send`・`text`・`busy`）。
 
 ### 3.3b WEATHER（天気専用ビュー）
 
@@ -107,7 +113,8 @@ ANSWER と同じスクロール可能テキスト表示レイヤーを共有す�
 （ADR-023）。応答は引き続き会話履歴にも保存される（保存範囲は変更なし）。
 ANSWER と同じく、読み上げがオンなら読み上げる（12 章）。
 
-- **SELECT / BACK** — HOME へ戻る
+- **SELECT** — 天気を読み上げる。読み上げ中なら止める（ADR-038）
+- **BACK** — HOME へ戻る
 - **UP / DOWN 短押し** — スクロール ±30 px
 
 ### 3.4 SLOT（「タイマー」「ストップウォッチ」専用ビュー）
@@ -234,6 +241,17 @@ SLOT（3.4）のストップウォッチ画面で DOWN を押すと開く。ANSW
   から短縮）間隔で繰り返す。
 - **SELECT / BACK / UP / DOWN いずれか短押し** — バイブを止めて HOME へ戻る
 
+### 3.7 SETTINGS（設定）
+
+読み上げの音量を変える（ADR-038）。SLOT（3.4）のレイヤーを使い回し、タイトル「設定」、
+大きな数字で音量（10〜100、初期値 50）、その下に「読み上げの音量」を表示する。
+音量は PersistentStorage（キー 300）に保存し、起動時に読む。実際の音量は本体のスピーカー
+音量の設定との積。
+
+- **UP / DOWN**（押し続けで連続） — 音量を ±10
+- **SELECT** — 試しの声（「この音量で読み上げます。」）を鳴らす。鳴っていれば止める
+- **BACK** — HOME へ戻る
+
 ## 4. AppMessage プロトコル
 
 ### 4.1 キー定義
@@ -252,7 +270,9 @@ SLOT（3.4）のストップウォッチ画面で DOWN を押すと開く。ANSW
   "KEY_PCM_CREDIT":      9,
   "KEY_PCM_TOTAL":       10,
   "KEY_PCM_CHUNK":       11,
-  "KEY_PCM_END":         12
+  "KEY_PCM_END":         12,
+  "KEY_SPEAK_TEXT":      13,
+  "KEY_SPEAK_STATE":     14
 }
 ```
 
@@ -275,7 +295,9 @@ Phone → Watch: { KEY_STOPWATCH_START: 1, KEY_TIMER_LABEL: "<ラベル|空文�
 読み上げ（12 章）:
 
 ```
-Watch → Phone: { KEY_SPEAK: <SpeakerPcmFormat>, KEY_PCM_CHUNK_MAX: <bytes>, KEY_PCM_CREDIT: <bytes> }
+Watch → Phone: { KEY_SPEAK: <SpeakerPcmFormat>, KEY_PCM_CHUNK_MAX: <bytes>, KEY_PCM_CREDIT: <bytes>,
+                 KEY_SPEAK_TEXT: "<読む文。表示中の回答、≤512 bytes>" }
+Phone → Watch: { KEY_SPEAK_STATE: "prep" }          （モデルの用意待ち。"off"・"err:<理由>" は End の直前に送る）
 Phone → Watch: { KEY_PCM_TOTAL: <bytes> }           （開始の合図。値は 1 文目の長さで、統計にだけ使う）
 Phone → Watch: { KEY_PCM_CHUNK: <byte array> } × n   （クレジットの範囲で 1 件ずつ）
 Watch → Phone: { KEY_PCM_CREDIT: <bytes> }          （リングバッファが空いた分）
@@ -292,7 +314,7 @@ Watch → Phone: { KEY_COMMAND: "speak_stop" }        （画面を離れたと�
 | 種別             | サイズ |
 |------------------|--------|
 | AppMessage inbox | min(max, 8192) bytes（PCM を載せるため、ADR-036） |
-| AppMessage outbox| min(max, 512) bytes |
+| AppMessage outbox| min(max, 1024) bytes（読む文を送るため、ADR-038） |
 | C クエリバッファ | 512 bytes |
 | C レスポンスバッファ | 512 bytes |
 | JS 応答トリム上限 | 500 文字 |

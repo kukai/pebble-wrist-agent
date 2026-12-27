@@ -18,6 +18,9 @@ var KEY_PCM_CREDIT      = 9;
 var KEY_PCM_TOTAL       = 10;
 var KEY_PCM_CHUNK       = 11;
 var KEY_PCM_END         = 12;
+// ADR-038
+var KEY_SPEAK_TEXT      = 13;   // watch -> phone: 読み上げる文（表示中の回答）
+var KEY_SPEAK_STATE     = 14;   // phone -> watch: 'prep' | 'off' | 'err:<理由>'
 
 // 音声合成は PKJS の中の chibi-tts（ADR-037、SPECS.md 12 章）。オン・オフは設定ページ（既定はオン）。
 var SPEAK_SETTING = 'speak_enabled';  // '0' ならオフ。未設定はオン
@@ -94,10 +97,19 @@ function payloadValue(payload, key, name) {
   return payload[key] !== undefined ? payload[key] : payload[name];
 }
 
-// 音声が取れなかったときも End を送り、ウォッチの待ち受けを終わらせる
-function endSpeech(reason) {
+// 読み上げの状態をウォッチの画面下に出す（ADR-038）
+function sendSpeakState(state) {
+  var dict = {};
+  dict[KEY_SPEAK_STATE] = state.substring(0, 30);
+  Pebble.sendAppMessage(dict);
+}
+
+// 音声が作れなかったときも End を送り、ウォッチの待ち受けを終わらせる。
+// state を渡すと、その理由をウォッチに出す（'off' または 'err:...'）。
+function endSpeech(reason, state) {
   console.log('[WA] speech skipped: ' + reason);
   pcmSender.cancel();
+  if (state) sendSpeakState(state);
   var dict = {};
   dict[KEY_PCM_END] = 1;
   Pebble.sendAppMessage(dict);
@@ -108,35 +120,41 @@ function speakEnabled() {
 }
 
 // 文ごとに合成し、1 文目ができたら送り始める。合成中は JS が止まるので、1 文ずつ setTimeout で区切り、
-// その合間に送信とクレジットの処理が進むようにする。
+// その合間に送信とクレジットの処理が進むようにする。合成に失敗した文は飛ばす（ADR-038）。
 function speakPieces(id, pieces, format, chunkMax, credit) {
   var index = 0;
+  var started = false;
+  var lastError = '';
   function next() {
     if (id !== speakRequest) return;
     if (index >= pieces.length) {
-      pcmSender.end();
+      if (started) {
+        pcmSender.end();
+      } else {
+        endSpeech('no audio: ' + lastError, 'err:synth');
+      }
       return;
     }
     var pcm = null;
     try {
       pcm = chibiTts.synth(pieces[index], format);
     } catch (e) {
-      console.log('[WA] synth failed: ' + e);
+      lastError = String(e && e.message || e).substring(0, 60);
+      console.log('[WA] synth failed, skipped: "' + pieces[index] + '" ' + lastError);
     }
     if (id !== speakRequest) return;
-    if (index === 0) {
-      if (!pcm || !pcm.length) {
-        endSpeech('synth failed');
-        return;
+    if (pcm && pcm.length) {
+      if (!started) {
+        started = true;
+        pcmSender.stream(pcm, {
+          chunkMax: chunkMax,
+          credit: credit,
+          onDone: function(stat) { console.log('[WA] speech sent: ' + stat); },
+          onError: function(msg) { endSpeech(msg, 'err:send'); }
+        });
+      } else {
+        pcmSender.append(pcm);
       }
-      pcmSender.stream(pcm, {
-        chunkMax: chunkMax,
-        credit: credit,
-        onDone: function(stat) { console.log('[WA] speech sent: ' + stat); },
-        onError: function(msg) { endSpeech(msg); }
-      });
-    } else if (pcm && pcm.length) {
-      pcmSender.append(pcm);
     }
     index++;
     setTimeout(next, 0);
@@ -144,22 +162,24 @@ function speakPieces(id, pieces, format, chunkMax, credit) {
   next();
 }
 
-function handleSpeak(format, chunkMax, credit) {
+// text はウォッチが送ってきた表示中の回答。古いウォッチ側からは来ないので、最後の回答で代える。
+function handleSpeak(format, chunkMax, credit, text) {
   var id = ++speakRequest;
   if (!speakEnabled()) {
-    endSpeech('off');
+    endSpeech('off', 'off');
     return;
   }
-  var pieces = chibiTts.sentences(lastAnswer || '');
+  var pieces = chibiTts.sentences(text || lastAnswer || '');
   if (!pieces.length) {
-    endSpeech('no answer');
+    endSpeech('no text', 'err:text');
     return;
   }
   // 初回はモデルの準備（保存があれば読み込み、なければダウンロード）を待ってから話す
+  if (!chibiTts.ready()) sendSpeakState('prep');
   chibiTts.prepare(function(err) {
     if (id !== speakRequest) return;
     if (err) {
-      endSpeech(err);
+      endSpeech(err, err.indexOf('download') === 0 ? 'err:download' : 'err:load');
       return;
     }
     speakPieces(id, pieces, format, chunkMax, credit);
@@ -519,7 +539,8 @@ Pebble.addEventListener('appmessage', function(e) {
   var credit  = payloadValue(payload, KEY_PCM_CREDIT, 'KEY_PCM_CREDIT');
 
   if (speak !== undefined) {
-    handleSpeak(speak, payloadValue(payload, KEY_PCM_CHUNK_MAX, 'KEY_PCM_CHUNK_MAX'), credit);
+    handleSpeak(speak, payloadValue(payload, KEY_PCM_CHUNK_MAX, 'KEY_PCM_CHUNK_MAX'), credit,
+      payloadValue(payload, KEY_SPEAK_TEXT, 'KEY_SPEAK_TEXT'));
   } else if (credit !== undefined) {
     pcmSender.addCredit(credit);
   }
