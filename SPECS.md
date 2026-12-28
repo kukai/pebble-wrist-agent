@@ -102,7 +102,7 @@ HOME の「会話履歴」項目からも遷移可能。
 新しい回答が届いて ANSWER を開いたときは、読み上げがオンなら PKJS の chibi-tts で読み上げる
 （12 章、ADR-036・ADR-037）。会話履歴から開いたときは自動では読まず、SELECT で読む。画面を離れると止まる。
 下部のヒントは読み上げの状態を出す: 止まっているとき「SEL:読む UP/DN長:前後」、
-「準備中…」（モデルの用意待ち）、「合成中…」、「読み上げ中」、「消音中(本体設定)」、
+「準備中…」（モデルの用意待ち）、「合成中 2/5」（何文目を合成中か）、「読み上げ中」、「消音中(本体設定)」、「応答なし」（20 秒音が届かず打ち切った）、
 「スピーカーを開けず」、「読み上げオフ(設定)」、「読めず:<理由>」（`download`・`load`・`synth`・`send`・`text`・`busy`）。
 
 ### 3.3b WEATHER（天気専用ビュー）
@@ -297,7 +297,7 @@ Phone → Watch: { KEY_STOPWATCH_START: 1, KEY_TIMER_LABEL: "<ラベル|空文�
 ```
 Watch → Phone: { KEY_SPEAK: <SpeakerPcmFormat>, KEY_PCM_CHUNK_MAX: <bytes>, KEY_PCM_CREDIT: <bytes>,
                  KEY_SPEAK_TEXT: "<読む文。表示中の回答、≤512 bytes>" }
-Phone → Watch: { KEY_SPEAK_STATE: "prep" }          （モデルの用意待ち。"off"・"err:<理由>" は End の直前に送る）
+Phone → Watch: { KEY_SPEAK_STATE: "prep" | "synth:<i>/<n>" }  （モデルの用意待ち・i 文目を合成中。"off"・"err:<理由>" は End の直前に送る）
 Phone → Watch: { KEY_PCM_TOTAL: <bytes> }           （開始の合図。値は 1 文目の長さで、統計にだけ使う）
 Phone → Watch: { KEY_PCM_CHUNK: <byte array> } × n   （クレジットの範囲で 1 件ずつ）
 Watch → Phone: { KEY_PCM_CREDIT: <bytes> }          （リングバッファが空いた分）
@@ -493,7 +493,10 @@ UUID 変更後は設定 UI からキーを再入力すること（ADR-012 参照
   要求が来たら、用意を待ってから話す。
 - 回答（≤500 文字）から Markdown 記号・URL・行頭の箇条書き記号を除き、文末（。！？!?、改行）で
   区切る。40 文字を超える文は読点・空白で切る。1 文目ができたら送り始め、残りは 1 文ずつ
-  合成して後ろにつなげる（合成中は JS が止まるため、文の間で送信が進む）。
+  合成して後ろにつなげる（合成中は JS が止まるため、文の間で送信が進む）。次の文の合成は、タイマーに加えて
+  チャンクの受領とクレジットの受信のたびにも進める（iOS で Pebble アプリが裏にあるとタイマーが止まるため、ADR-039）。
+- ウォッチは読み上げを頼んでから 20 秒ごとに見張り、PCM が増えず End も来ていなければ打ち切って
+  「応答なし」を出し、`speak_stop` を送る（ADR-039）。
 - 実装: `src/pkjs/chibi_tts.js`（モデル・合成）、`src/pkjs/chibi_bundle.js`（chibi-runtime を
   文字列で同梱、`tools/chibi/gen_bundle.py` で生成、Apache-2.0）、`src/pkjs/pcm_sender.js`
   （`stream`/`append`/`end` で文ごとに送る）。

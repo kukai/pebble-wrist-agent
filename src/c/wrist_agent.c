@@ -1518,6 +1518,39 @@ static int         s_speak_retry_left;
 
 static void speak_send(const char *text);
 
+// 見張り: 音が届かないまま止まったら打ち切る（ADR-039）。iPhone の Pebble アプリが裏で止められると、
+// PCM も End も来ないまま「合成中」で止まるため。
+#define SPEAK_WATCHDOG_MS 20000
+static AppTimer *s_speak_watchdog;
+static uint32_t  s_speak_watch_received;
+
+static void speak_watchdog(void *ctx) {
+  s_speak_watchdog = NULL;
+  const PcmPlayerStats *st = pcm_player_stats();
+  if (st->state == PcmPlayerIdle) return;
+  if (st->t_last_byte == 0 && st->received == s_speak_watch_received) {
+    pcm_player_stop();
+    strncpy(s_speak_note, "timeout", sizeof(s_speak_note) - 1);
+    s_speak_note[sizeof(s_speak_note) - 1] = '\0';
+    update_speak_hint();
+    DictionaryIterator *it;
+    if (app_message_outbox_begin(&it) == APP_MSG_OK) {
+      dict_write_cstring(it, KEY_COMMAND, "speak_stop");
+      app_message_outbox_send();
+    }
+    return;
+  }
+  s_speak_watch_received = st->received;
+  s_speak_watchdog = app_timer_register(SPEAK_WATCHDOG_MS, speak_watchdog, NULL);
+}
+
+static void speak_watchdog_cancel(void) {
+  if (s_speak_watchdog) {
+    app_timer_cancel(s_speak_watchdog);
+    s_speak_watchdog = NULL;
+  }
+}
+
 static void speak_retry(void *ctx) {
   s_speak_retry_timer = NULL;
   speak_send(s_speak_retry_text);
@@ -1552,7 +1585,13 @@ static void speak_send(const char *text) {
   dict_write_uint32(it, KEY_PCM_CHUNK_MAX, s_inbox_size - PCM_DICT_OVERHEAD);
   dict_write_uint32(it, KEY_PCM_CREDIT, pcm_player_initial_credit());
   dict_write_cstring(it, KEY_SPEAK_TEXT, text);
-  if (app_message_outbox_send() != APP_MSG_OK) pcm_player_stop();
+  if (app_message_outbox_send() != APP_MSG_OK) {
+    pcm_player_stop();
+  } else {
+    speak_watchdog_cancel();
+    s_speak_watch_received = 0;
+    s_speak_watchdog = app_timer_register(SPEAK_WATCHDOG_MS, speak_watchdog, NULL);
+  }
   update_speak_hint();
 }
 
@@ -1562,7 +1601,10 @@ static void update_speak_hint(void) {
   const PcmPlayerStats *st = pcm_player_stats();
   char hint[sizeof(s_speak_hint)];
   if (st->state == PcmPlayerBuffering) {
-    if (strcmp(s_speak_note, "prep") == 0) {
+    if (strncmp(s_speak_note, "synth:", 6) == 0) {
+      snprintf(hint, sizeof(hint), "\xe5\x90\x88\xe6\x88\x90\xe4\xb8\xad ""%s SEL:""\xe6\xad\xa2\xe3\x82\x81\xe3\x82\x8b", s_speak_note + 6);
+      // UTF-8: "合成中 %s SEL:止める"
+    } else if (strcmp(s_speak_note, "prep") == 0) {
       snprintf(hint, sizeof(hint), "\xe6\xba\x96\xe5\x82\x99\xe4\xb8\xad\xe2\x80\xa6 SEL:\xe6\xad\xa2\xe3\x82\x81\xe3\x82\x8b");  // UTF-8: "準備中… SEL:止める"
     } else {
       snprintf(hint, sizeof(hint), "\xe5\x90\x88\xe6\x88\x90\xe4\xb8\xad\xe2\x80\xa6 SEL:\xe6\xad\xa2\xe3\x82\x81\xe3\x82\x8b");  // UTF-8: "合成中… SEL:止める"
@@ -1575,6 +1617,8 @@ static void update_speak_hint(void) {
     }
   } else if (st->failed_open) {
     snprintf(hint, sizeof(hint), "\xe3\x82\xb9\xe3\x83\x94\xe3\x83\xbc\xe3\x82\xab\xe3\x83\xbc\xe3\x82\x92\xe9\x96\x8b\xe3\x81\x91\xe3\x81\x9a");  // UTF-8: "スピーカーを開けず"
+  } else if (strcmp(s_speak_note, "timeout") == 0) {
+    snprintf(hint, sizeof(hint), "\xe5\xbf\x9c\xe7\xad\x94\xe3\x81\xaa\xe3\x81\x97 SEL:\xe3\x82\x82\xe3\x81\x86\xe4\xb8\x80\xe5\xba\xa6");  // UTF-8: "応答なし SEL:もう一度"
   } else if (strcmp(s_speak_note, "off") == 0) {
     snprintf(hint, sizeof(hint), "\xe8\xaa\xad\xe3\x81\xbf\xe4\xb8\x8a\xe3\x81\x92\xe3\x82\xaa\xe3\x83\x95(\xe8\xa8\xad\xe5\xae\x9a)");  // UTF-8: "読み上げオフ(設定)"
   } else if (strncmp(s_speak_note, "err:", 4) == 0) {
@@ -1595,6 +1639,7 @@ static void pcm_changed(void *ctx) {
 }
 
 static void speak_stop(void) {
+  speak_watchdog_cancel();
   if (s_speak_retry_timer) {
     app_timer_cancel(s_speak_retry_timer);
     s_speak_retry_timer = NULL;

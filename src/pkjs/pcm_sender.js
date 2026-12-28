@@ -67,6 +67,7 @@ function createSender(keys) {
       r.credit -= len;
       r.retries = 0;
       sendNext(r);
+      if (r.onProgress && run === r) r.onProgress();
     }, function () {
       r.sending = false;
       if (run !== r) return;
@@ -91,6 +92,7 @@ function createSender(keys) {
       chunkMax: opts.chunkMax,
       credit: opts.credit,
       stat: opts.stat || '',
+      onProgress: opts.onProgress,  // after each chunk is acknowledged
       onDone: opts.onDone,
       onError: opts.onError
     };
@@ -133,6 +135,7 @@ function createSender(keys) {
       if (!run) return;
       run.credit += n;
       if (run.waiting) sendNext(run);
+      if (run && run.onProgress) run.onProgress();
     },
     cancel: function () {
       run = null;

@@ -119,22 +119,30 @@ function speakEnabled() {
   return localStorage.getItem(SPEAK_SETTING) !== '0';
 }
 
-// 文ごとに合成し、1 文目ができたら送り始める。合成中は JS が止まるので、1 文ずつ setTimeout で区切り、
-// その合間に送信とクレジットの処理が進むようにする。合成に失敗した文は飛ばす（ADR-038）。
+// 文ごとに合成し、1 文目ができたら送り始める。合成中は JS が止まるので 1 文ずつ区切る。
+// iOS は裏に回ったアプリのタイマーを止めるので、次の文の合成はタイマーだけに頼らず、
+// ウォッチとのやり取り（チャンクの受領・クレジット）のたびにも進める（ADR-039）。
+// 合成に失敗した文は飛ばす（ADR-038）。
 function speakPieces(id, pieces, format, chunkMax, credit) {
   var index = 0;
   var started = false;
+  var busy = false;
   var lastError = '';
-  function next() {
-    if (id !== speakRequest) return;
+
+  function pump() {
+    if (id !== speakRequest || busy) return;
     if (index >= pieces.length) {
       if (started) {
         pcmSender.end();
       } else {
         endSpeech('no audio: ' + lastError, 'err:synth');
       }
+      index = pieces.length + 1;  // 一度だけ
       return;
     }
+    if (index > pieces.length) return;
+    busy = true;
+    sendSpeakState('synth:' + (index + 1) + '/' + pieces.length);
     var pcm = null;
     try {
       pcm = chibiTts.synth(pieces[index], format);
@@ -142,13 +150,16 @@ function speakPieces(id, pieces, format, chunkMax, credit) {
       lastError = String(e && e.message || e).substring(0, 60);
       console.log('[WA] synth failed, skipped: "' + pieces[index] + '" ' + lastError);
     }
+    busy = false;
     if (id !== speakRequest) return;
+    index++;
     if (pcm && pcm.length) {
       if (!started) {
         started = true;
         pcmSender.stream(pcm, {
           chunkMax: chunkMax,
           credit: credit,
+          onProgress: pump,
           onDone: function(stat) { console.log('[WA] speech sent: ' + stat); },
           onError: function(msg) { endSpeech(msg, 'err:send'); }
         });
@@ -156,10 +167,13 @@ function speakPieces(id, pieces, format, chunkMax, credit) {
         pcmSender.append(pcm);
       }
     }
-    index++;
-    setTimeout(next, 0);
+    if (!started) {
+      pump();  // まだ 1 文も送れていなければ、タイマーを待たずに次の文へ
+      return;
+    }
+    setTimeout(pump, 0);  // 前面ならすぐ次へ。裏で止まっても上の onProgress で進む
   }
-  next();
+  pump();
 }
 
 // text はウォッチが送ってきた表示中の回答。古いウォッチ側からは来ないので、最後の回答で代える。
