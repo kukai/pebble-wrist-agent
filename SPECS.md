@@ -98,6 +98,23 @@ MenuLayer を配置した**単一セクション・固定 6 行**構成（`s_hom
 - 待っている間に別の画面（タイマー満了の ALARM など）へ移ったら、送らない
 - 「天気」の定型文は音声を使わないので、この画面を通らず直接送る
 
+### 3.1c LISTEN / TRANSCRIBE / STT_FAIL（自前の音声認識、ADR-051）
+
+設定（9 章）で「音声認識にOpenAIを使う」をオンにしたときだけ、標準の Dictation の代わりに通る。文字にできたら
+HEARD（3.1b）へ進み、そこから先は標準と同じ。3 画面とも ANSWER のレイヤーを使い回す。
+
+| 画面 | 表示 | SELECT | BACK |
+|------|------|--------|------|
+| LISTEN | 「準備中...」→「話してください」と操作 | 話し終える（マイクが始まってから） | やめて HOME へ |
+| TRANSCRIBE | 「文字にしています...」 | − | やめて HOME へ |
+| STT_FAIL | 「文字にできず」と理由 | 同じ音声をもう一度送る | 標準の音声入力で言い直す |
+
+- LISTEN の間は、画面の下にシステムの「Listening」の表示が出る（消せない）。下部の帯は隠れるので使わず、操作は本文に書く。
+- 話し終わりは PKJS が決める（13 章）。声がなければ「声を聞き取れず」で HOME へ戻り、OpenAI には送らない。
+- 通知などで画面を離れるとマイクが止まり、「聞き取りが中断」で HOME へ戻る。スマホ側に断られたら「マイクの許可を確認」。
+- マイクを始められない（スマホと未接続など）ときは、標準の Dictation を開く。
+- PKJS から何も届かないときの保険として、聞き取りは 25 秒、文字にする間は 30 秒でやめる。
+
 ### 3.2 LOADING
 
 "考え中..." を表示。操作無効（ボタン設定なし）。
@@ -291,7 +308,10 @@ SLOT（3.4）のストップウォッチ画面で DOWN を押すと開く。ANSW
   "KEY_SPEAK_TEXT":      13,
   "KEY_SPEAK_STATE":     14,
   "KEY_PCM_RX":          15,
-  "KEY_SPEAK_SPEED":     16
+  "KEY_SPEAK_SPEED":     16,
+  "KEY_STT":             17,
+  "KEY_LISTEN":          18,
+  "KEY_HEARD":           19
 }
 ```
 
@@ -300,6 +320,11 @@ SLOT（3.4）のストップウォッチ画面で DOWN を押すと開く。ANSW
 ```
 Watch → Phone: { KEY_QUERY: "<音声認識テキスト>" }
 Phone → Watch: { KEY_RESPONSE: "<AI応答テキスト (≤500文字)>" }
+
+Phone → Watch: { KEY_STT: 1|0 }              起動時と設定の保存時。1 = 自前の音声認識（persist 302 に保存）
+Phone → Watch: { KEY_LISTEN: "end" | "nospeech" | "err:<理由>" }
+Phone → Watch: { KEY_HEARD: "<聞き取った文 (≤480バイト)>" }
+Watch → Phone: { KEY_COMMAND: "listen_end" | "listen_cancel" | "listen_retry" }
 
 Watch → Phone: { KEY_COMMAND: "reset" }
 Phone → Watch: { KEY_STATUS: "reset_ok" }
@@ -473,13 +498,15 @@ UUID 変更後は設定 UI からキーを再入力すること（ADR-012 参照
 
 - ホスト: `https://kukai.github.io/pebble-wrist-agent/config/`
 - URL パラメータ:
-  - `?v=N` — キャッシュバスト用バージョン番号（現在 v=9）
+  - `?v=N` — キャッシュバスト用バージョン番号（現在 v=10）
   - `&return_to=pebblejs://close` — 保存後のリダイレクト先
   - `&has_key=1|0` — キーが設定済みか。キー（一部も含む）は URL に載せない（ADR-046）。
     古いアプリが付ける `&current=<masked>` は、設定済みの印としてだけ扱い表示しない
   - `&speak=1|0` — 「回答を読み上げる」の現在値（12 章）
-- 戻り値（`#` 以降の JSON）: `{ "apiKey"?: "...", "speak": true|false }`。キーが設定済みなら
-  空欄のまま保存でき、そのときは `speak` だけを返す。`{ "cancelled": true }` は変更なし。
+  - `&stt=1|0` — 「音声認識にOpenAIを使う」の現在値（13 章）。付いていない古いアプリには、この項目を出さない
+  - `#words=...` — よく使う名前の一覧。`#` の後ろなので、設定ページのサーバーには送られない
+- 戻り値（`#` 以降の JSON）: `{ "apiKey"?: "...", "speak": true|false, "stt"?: true|false, "words"?: "1行1語" }`。キーが設定済みなら
+  空欄のまま保存でき、そのときは `apiKey` を返さない。`{ "cancelled": true }` は変更なし。
 
 ## 10. ビルドターゲット
 
@@ -498,9 +525,9 @@ UUID 変更後は設定 UI からキーを再入力すること（ADR-012 参照
 
 | 権限 | 必須 | 使いみち |
 |------|------|----------|
-| Internet | ○ | `api.openai.com`（回答）、`geocoding-api.open-meteo.com`・`api.open-meteo.com`（天気）、`raw.githubusercontent.com`（読み上げのモデル）、`kukai.github.io`（設定ページ） |
+| Internet | ○ | `api.openai.com`（回答・音声認識）、`geocoding-api.open-meteo.com`・`api.open-meteo.com`（天気）、`raw.githubusercontent.com`（読み上げのモデル）、`kukai.github.io`（設定ページ） |
 | Location | − | 地名なしで天気を聞いたときの現在地 |
-| WatchMicrophone | − | 宣言だけ。まだ使っていない（音声入力は標準の Dictation） |
+| WatchMicrophone | − | 自前の音声認識（13 章）。標準の Dictation には要らない |
 
 ## 11. リソース
 
@@ -550,3 +577,18 @@ UUID 変更後は設定 UI からキーを再入力すること（ADR-012 参照
 - 読み上げ中（合成を待つ間も）はバックライトを点けたままにし、終わったら自動に戻す。
 - オフ・用意できない・合成に失敗したときは `KEY_PCM_END` だけを送り、鳴らさず文字だけ。
 - 画面が変わるか、ANSWER で履歴を前後に移ると止まる。
+
+## 13. 自前の音声認識（ADR-051）
+
+既定はオフ（標準の Dictation）。オンのとき、ウォッチは Microphone API の `mic_stream_to_phone_start()` でマイクの音声
+（16 kHz・16bit・モノラル）を PKJS へ流し、`src/pkjs/stt.js` が話し終わりを見つけて OpenAI の `gpt-transcribe` で文字にする。
+
+- **話し終わり**: 100 ms ごとの音量で決める。直近 5 秒の下から 10% を周りの音とみなし、その 2.2 倍（下限 150）を
+  超えたら声とする。声のあと 1.5 秒静かなら終わり、5 秒待っても声がなければやめる。上限は 15 秒。
+- **送る内容**: `POST https://api.openai.com/v1/audio/transcriptions` に WAV を multipart で送る。`model=gpt-transcribe`、
+  `languages[]=ja`、`keywords[]=` に名前の一覧（100 語まで。`<` `>` と改行は、1 つでもあると要求ごと断られるので除く）。
+  API キーは回答用と同じもの。
+- **失敗したとき**: 12 秒で時間切れ。時間切れ・通信エラー・429・5xx は自動で 1 回だけ送り直し、だめなら STT_FAIL を出す。
+  音声は送り直しのために PKJS のメモリに 1 回分だけ残し、次の聞き取りや取り消しで捨てる。ファイルには保存しない。
+- **設定**: localStorage の `stt_own`（`1` でオン）と `stt_words`（1 行 1 語）。
+- **別のサービスに替えるとき**: 送り先に依存するのは `stt.js` の `transcribe()` だけ。通信先は 10 章の権限にも足す。
