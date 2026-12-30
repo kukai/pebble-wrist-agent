@@ -13,7 +13,7 @@ You need:
 - A Pebble watch on the `emery` platform (the only build target) with a microphone and speaker for voice
   input and reading aloud.
 - The Pebble app on your phone.
-- An OpenAI API key. Each question is a paid request to OpenAI (`gpt-4o-mini`), billed to your key.
+- An OpenAI API key. Each question is a paid request to OpenAI (`gpt-6-luna`), billed to your key.
 
 Build and install with the Pebble SDK:
 

@@ -374,6 +374,8 @@ var OPENAI_TOOLS = [
   }
 ];
 
+var OPENAI_MODEL = 'gpt-6-luna';  // ADR-049
+
 // ツール実行→再問い合わせの最大ラウンド数（無限ループ防止）
 var MAX_TOOL_ROUNDS = 2;
 
@@ -554,8 +556,10 @@ function buildMessages(extraMessages) {
 
 function runCompletion(apiKey, extraMessages, round) {
   var body = JSON.stringify({
-    model: 'gpt-4o-mini',
-    max_tokens: 400,  // 回答とその読み
+    model: OPENAI_MODEL,
+    // Chat Completions で tools を使えるのは none のときだけ。既定の medium は遅く、考えた分も上限に数えられる
+    reasoning_effort: 'none',
+    max_completion_tokens: 400,  // 回答とその読み。このモデルは max_tokens を受け付けない
     messages: buildMessages(extraMessages),
     tools: OPENAI_TOOLS
   });
