@@ -398,9 +398,9 @@ Watch → Phone: { KEY_COMMAND: "speak_stop" }        （画面を離れたと�
 |----------------|-------------------------------------------------|
 | エンドポイント | `https://api.openai.com/v1/chat/completions`    |
 | モデル         | `gpt-4o-mini`                                   |
-| max_tokens     | 200                                             |
+| max_tokens     | 400（回答と「よみ:」の行。12 章）                 |
 | タイムアウト   | 15,000 ms                                       |
-| system 指示    | "You are a helpful assistant on a smartwatch. Answer concisely." + 今日の日付 |
+| system 指示    | "You are a helpful assistant on a smartwatch. Answer concisely in plain text. Do not use emoji or Markdown." + 今日の日付 + 「よみ:」の行の書き方（12 章） |
 | リトライ       | NACK 時 500 ms 後に 1 回再送（sendWithRetry）   |
 | ツール         | `get_weather` / `set_timer` / `start_stopwatch`（7.1〜7.2 参照）。実行は最大 2 ラウンド |
 
@@ -445,7 +445,7 @@ tool 往復メッセージ（assistant の `tool_calls` / role=`tool`）は会�
 3. `webviewclosed` イベントで JS が受け取り `localStorage.setItem('openai_api_key', key)` に保存
 4. 書き込み検証: `getItem` で読み返して一致チェック
 5. 成功時 `key_saved`、失敗時 `error:ls_write_fail` を送信
-6. `HARDCODED_API_KEY` 変数（開発用、空文字がデフォルト）が localStorage より優先
+6. キーをソースに書く方法はない（公開リポジトリのため。ADR-046）
 
 注意: PebbleKit JS の localStorage はアプリ UUID ごとに分離されるため、
 `appinfo.json` の UUID を変更すると保存済みキーは参照できなくなる。
@@ -455,9 +455,10 @@ UUID 変更後は設定 UI からキーを再入力すること（ADR-012 参照
 
 - ホスト: `https://kukai.github.io/pebble-wrist-agent/config/`
 - URL パラメータ:
-  - `?v=N` — キャッシュバスト用バージョン番号（現在 v=8）
+  - `?v=N` — キャッシュバスト用バージョン番号（現在 v=9）
   - `&return_to=pebblejs://close` — 保存後のリダイレクト先
-  - `&current=<masked>` — 設定済みキーのマスク表示用
+  - `&has_key=1|0` — キーが設定済みか。キー（一部も含む）は URL に載せない（ADR-046）。
+    古いアプリが付ける `&current=<masked>` は、設定済みの印としてだけ扱い表示しない
   - `&speak=1|0` — 「回答を読み上げる」の現在値（12 章）
 - 戻り値（`#` 以降の JSON）: `{ "apiKey"?: "...", "speak": true|false }`。キーが設定済みなら
   空欄のまま保存でき、そのときは `speak` だけを返す。`{ "cancelled": true }` は変更なし。

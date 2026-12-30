@@ -6,6 +6,45 @@ read aloud on the watch speaker.
 - Specification: [SPECS.md](SPECS.md)
 - Design decisions: [docs/adr/ADR.md](docs/adr/ADR.md)
 
+## Getting started
+
+You need:
+
+- A Pebble watch on the `emery` platform (the only build target) with a microphone and speaker for voice
+  input and reading aloud.
+- The Pebble app on your phone.
+- An OpenAI API key. Each question is a paid request to OpenAI (`gpt-4o-mini`), billed to your key.
+
+Build and install with the Pebble SDK:
+
+```sh
+pebble build
+pebble install --phone <phone IP>   # or: pebble install --emulator emery
+```
+
+Then open the app's settings in the Pebble phone app, enter your API key, and choose whether answers are
+read aloud. The key is stored only in the app's storage on your phone; the settings page does not send it
+anywhere (it is handed back to the app through `pebblejs://close`).
+
+## Where your data goes
+
+- **OpenAI** (`api.openai.com`): what you say to the watch (as text) and the recent conversation.
+- **Open-Meteo** (`open-meteo.com`): for weather questions, the place name you asked about, or your phone's
+  location if you did not name one.
+- **GitHub** (`raw.githubusercontent.com`): on first use of reading aloud, the awa-tts files (about 80 KB)
+  are downloaded once from a fixed commit and checked by SHA-256.
+- **GitHub Pages** (`kukai.github.io`): the settings page. Only whether a key is set and the read-aloud
+  setting are passed in its URL, never the key.
+
+## Known limitations
+
+- Japanese only for reading aloud. The voice is small and less clear than larger TTS models, and readings or
+  accents of uncommon words can be wrong.
+- No sound while the watch is muted or in Quiet Time. On iPhone, reading aloud with the Pebble app in the
+  background depends on how long iOS lets the app run.
+- Reading aloud needs a network connection the first time (to download awa-tts).
+- Tested only on `emery`.
+
 ## Credits
 
 - Speech synthesis: [awa-tts](https://github.com/sizumita/awa-tts) by its contributors (Apache License 2.0).
