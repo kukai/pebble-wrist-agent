@@ -89,10 +89,11 @@ If no rework occurred, output nothing. Do not pad.
 - Test: なし（エミュレータ・実機での手動確認）
 - Lint: なし
 - Conventions that differ from language defaults:
-  - pkjs は ES5 必須（アロー関数・`const`/`let`・`findIndex` 等禁止）
+  - pkjs は ES5 必須（アロー関数・`const`/`let`・`findIndex`・TypedArray の `slice` 等禁止）
   - C 内の日本語リテラルは UTF-8 エスケープ `\xNN` で記述
 - 現行仕様は `SPECS.md`（上書き更新のスナップショット）、AppMessage キーは `appinfo.json` を参照
 - 設定 Web UI: `config/index.html`（GitHub Pages でホスト）
 - GitHub 運用: PR タイトルは英語・本文は日本語。main へのマージ前に必ず
   `staging` ブランチ経由で CloudPebble ビルドを確認（skill: `pre-merge-staging`）
 - 詳細な過去の経緯・制約は `CLAUDE.legacy.md` と `docs/adr/ADR.md` を参照
+- 読み上げ（`src/pkjs/awa_tts.js`・`speech_text.js`・読みの処理）を触るときは `.claude/rules/speech.md` を読む

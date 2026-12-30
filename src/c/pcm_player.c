@@ -23,6 +23,7 @@ static uint32_t s_written;            // bytes handed to the speaker
 static uint32_t s_silence_bytes;      // estimated silence the speaker inserted
 static bool s_in_underrun;
 static uint32_t s_freed_since_credit;
+static bool s_rx_pending;             // a receipt (bytes received so far) is owed to the phone
 static AppTimer *s_timer;
 static ResHandle s_res;
 static uint32_t s_res_offset, s_res_size;
@@ -76,13 +77,22 @@ static void ring_consume(uint32_t n) {
 
 // ---- playback ----
 
+// Credit and the receipt go in one message. The receipt (bytes received so far) was added
+// so the phone could send without waiting for its ack (ADR-042); the phone now sends one chunk
+// per ack and only records the receipt (ADR-044).
 static void send_credit(bool force) {
   if (s_source != SRC_REMOTE || s_input_done) return;
-  if (!force && s_freed_since_credit < CREDIT_STEP) return;
+  bool credit = force || s_freed_since_credit >= CREDIT_STEP;
+  bool rx = s_rx_pending && s_cfg.key_rx;
+  if (!credit && !rx) return;
   DictionaryIterator *it;
   if (app_message_outbox_begin(&it) != APP_MSG_OK) return;  // busy: try on the next tick
-  dict_write_uint32(it, s_cfg.key_credit, s_freed_since_credit);
-  if (app_message_outbox_send() == APP_MSG_OK) s_freed_since_credit = 0;
+  if (credit) dict_write_uint32(it, s_cfg.key_credit, s_freed_since_credit);
+  if (rx) dict_write_uint32(it, s_cfg.key_rx, s_stats.received);
+  if (app_message_outbox_send() == APP_MSG_OK) {
+    if (credit) s_freed_since_credit = 0;
+    s_rx_pending = false;
+  }
 }
 
 static void halt(void) {
@@ -206,6 +216,7 @@ static void reset_run(Source src, SpeakerPcmFormat fmt) {
   halt();
   s_head = s_tail = s_count = 0;
   s_freed_since_credit = 0;
+  s_rx_pending = false;
   s_input_done = false;
   s_written = s_silence_bytes = 0;
   s_in_underrun = false;
@@ -254,18 +265,24 @@ bool pcm_player_handle_message(DictionaryIterator *iter) {
     uint32_t n = ring_write(chunk->value->data, chunk->length);
     s_stats.received += chunk->length;
     s_stats.overflow += chunk->length - n;
+    s_rx_pending = true;
   }
   if (end) {
     s_input_done = true;
     s_stats.t_last_byte = pcm_player_now_ms();
   }
+  if (chunk) send_credit(false);  // receipt now; if the outbox is busy, the next tick sends it
   return true;
 }
 
 bool pcm_player_handle_outbox_failed(DictionaryIterator *iter) {
   Tuple *credit = dict_find(iter, s_cfg.key_credit);
-  if (!credit) return false;
-  if (s_source == SRC_REMOTE) s_freed_since_credit += credit->value->uint32;
+  Tuple *rx = s_cfg.key_rx ? dict_find(iter, s_cfg.key_rx) : NULL;
+  if (!credit && !rx) return false;
+  if (s_source == SRC_REMOTE) {
+    if (credit) s_freed_since_credit += credit->value->uint32;
+    if (rx) s_rx_pending = true;
+  }
   return true;
 }
 

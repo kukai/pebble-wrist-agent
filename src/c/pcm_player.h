@@ -12,7 +12,7 @@
 
 #include <pebble.h>
 
-#define PCM_PLAYER_RING_SIZE    (32 * 1024)
+#define PCM_PLAYER_RING_SIZE    (32 * 1024)  // 1 s at 16 kHz 16-bit (4 s at 8 kHz 8-bit); a static array over 64 KB breaks the app header (ADR-043)
 #define PCM_PLAYER_PREBUFFER_MS 1000
 
 typedef struct {
@@ -20,6 +20,7 @@ typedef struct {
   uint32_t key_chunk;   // phone -> watch: byte array
   uint32_t key_end;     // phone -> watch: any value, no more chunks
   uint32_t key_credit;  // watch -> phone: uint32, extra bytes the phone may send
+  uint32_t key_rx;      // watch -> phone: uint32, bytes received so far (0 = not used)
   uint8_t volume;       // 0-100, scaled by the user's speaker volume setting
   void (*on_change)(void *ctx);  // state or numbers changed (UI refresh)
   void *ctx;
@@ -63,7 +64,7 @@ bool pcm_player_start_resource(uint32_t resource_id);
 bool pcm_player_handle_message(DictionaryIterator *iter);
 
 // Call from the app's outbox-failed handler. Returns true if the failed message
-// was a credit message; its credit is granted again on the next tick.
+// was a credit or receipt message; it is sent again on the next tick.
 bool pcm_player_handle_outbox_failed(DictionaryIterator *iter);
 
 void pcm_player_stop(void);

@@ -17,6 +17,10 @@
     #saveBtn { background: #4a90d9; color: #fff; }
     #cancelBtn { background: #2a2a2a; color: #aaa; border: 1px solid #444; }
     #status { font-size: 14px; color: #4a90d9; margin-top: 16px; min-height: 20px; }
+    .toggle { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+    .toggle label { margin-bottom: 0; font-size: 15px; color: #f0f0f0; }
+    .toggle input { width: 24px; height: 24px; margin: 0; }
+    .note { font-size: 12px; color: #888; margin-bottom: 24px; }
   </style>
 </head>
 <body>
@@ -25,6 +29,12 @@
 
   <label>API Key</label>
   <input type="password" id="apiKey" placeholder="sk-..." autocomplete="off">
+
+  <div class="toggle">
+    <label for="speak">回答を読み上げる</label>
+    <input type="checkbox" id="speak">
+  </div>
+  <div class="note">ウォッチのスピーカーで読み上げます。最初だけ音声合成のファイル（約80KB）をダウンロードします。</div>
 
   <button id="saveBtn" onclick="doSave()">保存</button>
   <button id="cancelBtn" onclick="doCancel()">キャンセル</button>
@@ -43,11 +53,15 @@
     }
 
     var returnTo = getParam('return_to') || 'pebblejs://close';
+    var speakParam = getParam('speak');
+    document.getElementById('speak').checked = speakParam !== '0';
 
     function doSave() {
       var key = document.getElementById('apiKey').value.trim();
-      if (!key) { alert('APIキーを入力してください'); return; }
-      document.location = returnTo + '#' + encodeURIComponent(JSON.stringify({ apiKey: key }));
+      var result = { speak: document.getElementById('speak').checked };
+      if (key) result.apiKey = key;
+      else if (!current) { alert('APIキーを入力してください'); return; }
+      document.location = returnTo + '#' + encodeURIComponent(JSON.stringify(result));
     }
 
     function doCancel() {
