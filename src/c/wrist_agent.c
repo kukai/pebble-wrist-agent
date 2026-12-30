@@ -34,6 +34,10 @@
 #define OUTBOX_SIZE_MAX     1024  // 読み上げる文（最大 512 bytes）を送るため（ADR-038）
 #define PCM_DICT_OVERHEAD   64
 
+// 聞き取った文を見せてから自動で送るまでの時間（ADR-047）
+#define HEARD_WAIT_MS       2000
+#define HEARD_BAR_HEIGHT    10
+
 // ---------------------------------------------------------------------------
 // Buffer sizes
 // ---------------------------------------------------------------------------
@@ -154,6 +158,7 @@ static const MenuRow s_home_rows[] = {
 // 表示/非表示と Click Config Provider を切り替えるだけの既存方式を踏襲する。
 typedef enum {
   SCREEN_HOME,
+  SCREEN_HEARD,     // 聞き取った文と残り時間のバー。ANSWER のレイヤーを使い回す（ADR-047）
   SCREEN_LOADING,
   SCREEN_ANSWER,
   SCREEN_WEATHER,
@@ -184,6 +189,11 @@ static TextLayer   *s_answer_title_layer;
 static ScrollLayer *s_answer_scroll_layer;
 static TextLayer   *s_answer_text_layer;
 static TextLayer   *s_answer_hint_layer;
+
+// Heard (聞き取った文の確認。文字は Answer のレイヤー、残り時間だけ専用のバー)
+static Layer       *s_heard_bar_layer;
+static Animation   *s_heard_anim;       // NULL = 待っていない
+static int          s_heard_left;       // 残り時間の割合 (0..ANIMATION_NORMALIZED_MAX)
 
 // Slot view (タイマー/ストップウォッチ共通の操作ビュー)
 static TextLayer   *s_slot_title_layer;
@@ -258,6 +268,8 @@ static void speak_start(const char *text);
 static void update_speak_hint(void);
 static void refresh_settings_screen(void);
 static void send_query(void);
+static void heard_cancel(void);
+static void refresh_heard_screen(void);
 static void send_reset_command(void);
 static void refresh_answer_screen(void);
 static void refresh_weather_screen(void);
@@ -829,6 +841,12 @@ static void refresh_laps_screen(void) {
   set_answer_style_content("Lap", body, "BACK: \xe6\x88\xbb\xe3\x82\x8b");  // UTF-8: "BACK: 戻る"
 }
 
+static void refresh_heard_screen(void) {
+  set_answer_style_content("\xe8\x81\x9e\xe3\x81\x8d\xe5\x8f\x96\xe3\x82\x8a", s_query_buf,
+                           "SEL:\xe9\x80\x81\xe3\x82\x8b BACK:\xe8\xa8\x80\xe3\x81\x84\xe7\x9b\xb4\xe3\x81\x99");
+  // UTF-8: "聞き取り" / "SEL:送る BACK:言い直す"
+}
+
 // ---------------------------------------------------------------------------
 // SCREEN_TIMER_SET (タイマー設定, 分秒ピッカー)
 // ---------------------------------------------------------------------------
@@ -1106,6 +1124,7 @@ static void hide_all_screens(void) {
   layer_set_hidden(text_layer_get_layer(s_answer_title_layer), true);
   layer_set_hidden(scroll_layer_get_layer(s_answer_scroll_layer), true);
   layer_set_hidden(text_layer_get_layer(s_answer_hint_layer), true);
+  layer_set_hidden(s_heard_bar_layer, true);
   layer_set_hidden(text_layer_get_layer(s_slot_title_layer), true);
   layer_set_hidden(text_layer_get_layer(s_slot_time_layer), true);
   layer_set_hidden(text_layer_get_layer(s_slot_sub_layer), true);
@@ -1303,6 +1322,77 @@ static void loading_click_config(void *ctx) {
   window_single_click_subscribe(BUTTON_ID_BACK, noop_click);
 }
 
+// ---------------------------------------------------------------------------
+// SCREEN_HEARD (聞き取った文を見せ、待ち時間が過ぎたら自動で送る。ADR-047)
+// ---------------------------------------------------------------------------
+static void heard_bar_draw(Layer *layer, GContext *ctx) {
+  GRect b = layer_get_bounds(layer);
+  graphics_context_set_fill_color(ctx, GColorWhite);
+  graphics_fill_rect(ctx, b, 0, GCornerNone);
+  b.size.w = (int16_t)((int32_t)b.size.w * s_heard_left / ANIMATION_NORMALIZED_MAX);
+  graphics_context_set_fill_color(ctx, GColorCobaltBlue);
+  graphics_fill_rect(ctx, b, 0, GCornerNone);
+}
+
+static void heard_anim_update(Animation *anim, const AnimationProgress progress) {
+  s_heard_left = ANIMATION_NORMALIZED_MAX - (int)progress;
+  layer_mark_dirty(s_heard_bar_layer);
+}
+
+static const AnimationImplementation s_heard_anim_impl = { .update = heard_anim_update };
+
+static void heard_anim_stopped(Animation *anim, bool finished, void *ctx) {
+  if (anim != s_heard_anim) return;  // 取り消し済み
+  s_heard_anim = NULL;               // 止まったアニメーションは SDK が破棄する
+  if (finished) send_query();
+}
+
+static void heard_cancel(void) {
+  if (!s_heard_anim) return;
+  Animation *anim = s_heard_anim;
+  s_heard_anim = NULL;  // 先に外し、stopped ハンドラで送らせない
+  animation_unschedule(anim);
+}
+
+static void heard_start(void) {
+  s_heard_left = ANIMATION_NORMALIZED_MAX;
+  show_screen(SCREEN_HEARD);
+  light_enable_interaction();
+  s_heard_anim = animation_create();
+  if (!s_heard_anim) {
+    send_query();
+    return;
+  }
+  animation_set_implementation(s_heard_anim, &s_heard_anim_impl);
+  animation_set_duration(s_heard_anim, HEARD_WAIT_MS);
+  animation_set_curve(s_heard_anim, AnimationCurveLinear);
+  animation_set_handlers(s_heard_anim, (AnimationHandlers){ .stopped = heard_anim_stopped }, NULL);
+  if (!animation_schedule(s_heard_anim)) {
+    animation_destroy(s_heard_anim);
+    s_heard_anim = NULL;
+    send_query();
+  }
+}
+
+static void heard_select_click(ClickRecognizerRef ref, void *ctx) {
+  heard_cancel();
+  send_query();
+}
+
+static void heard_back_click(ClickRecognizerRef ref, void *ctx) {
+  heard_cancel();
+  if (dictation_session_start(s_dictation_session) != DictationSessionStatusSuccess) {
+    set_home_status("\xe9\x9f\xb3\xe5\xa3\xb0\xe5\x85\xa5\xe5\x8a\x9b\xe3\x82\x92\xe9\x96\x8b\xe5\xa7\x8b\xe3\x81\xa7\xe3\x81\x8d\xe3\x81\x9a");
+    // UTF-8: "音声入力を開始できず"
+    show_screen(SCREEN_HOME);
+  }
+}
+
+static void heard_click_config(void *ctx) {
+  window_single_click_subscribe(BUTTON_ID_SELECT, heard_select_click);
+  window_single_click_subscribe(BUTTON_ID_BACK, heard_back_click);
+}
+
 // HOME: menu_layer_set_click_config_onto_window() が上書きする Click Config
 // Provider に対し、BACK ボタンだけ明示的にサブスクライブし直す。BACK は本来
 // 何もバインドしなければデフォルトで「ウィンドウを閉じる」動作にフォールバック
@@ -1343,6 +1433,7 @@ static void home_click_config_provider(void *context) {
 // ---------------------------------------------------------------------------
 static void show_screen(Screen screen) {
   speak_stop();  // 画面が変わったら読み上げを止める（ADR-036）
+  heard_cancel();  // 聞き取りの確認中に別の画面（タイマー満了など）へ移ったら、送らない（ADR-047）
   s_current_screen = screen;
   hide_all_screens();
 
@@ -1364,6 +1455,15 @@ static void show_screen(Screen screen) {
                                     MenuRowAlignTop, false);
       window_set_click_config_provider_with_context(
         s_window, home_click_config_provider, s_home_menu_layer);
+      break;
+
+    case SCREEN_HEARD:
+      refresh_heard_screen();
+      layer_set_hidden(text_layer_get_layer(s_answer_title_layer), false);
+      layer_set_hidden(scroll_layer_get_layer(s_answer_scroll_layer), false);
+      layer_set_hidden(text_layer_get_layer(s_answer_hint_layer), false);
+      layer_set_hidden(s_heard_bar_layer, false);
+      window_set_click_config_provider(s_window, heard_click_config);
       break;
 
     case SCREEN_LOADING:
@@ -1808,7 +1908,7 @@ static void dictation_session_callback(DictationSession *session,
   if (status == DictationSessionStatusSuccess) {
     strncpy(s_query_buf, transcription, QUERY_BUF_SIZE - 1);
     s_query_buf[QUERY_BUF_SIZE - 1] = '\0';
-    send_query();
+    heard_start();
   } else {
     set_home_status("認識失敗。再試行を");
     show_screen(SCREEN_HOME);
@@ -1894,6 +1994,12 @@ static void window_load(Window *window) {
   layer_add_child(root, scroll_layer_get_layer(s_answer_scroll_layer));
 
   s_answer_hint_layer = make_bottom_hint(root, bounds, "");
+
+  // 聞き取りの確認中だけ出す残り時間のバー（下部ヒントのすぐ上）
+  s_heard_bar_layer = layer_create(
+    GRect(0, content_bot - HEARD_BAR_HEIGHT, bounds.size.w, HEARD_BAR_HEIGHT));
+  layer_set_update_proc(s_heard_bar_layer, heard_bar_draw);
+  layer_add_child(root, s_heard_bar_layer);
 
   // ── Slot view (タイマー/ストップウォッチ) ───────────────────────────────
   // 時間表示+サブテキストのブロックをコンテンツ領域内で上下中央に配置する。
@@ -1994,6 +2100,8 @@ static void window_unload(Window *window) {
   text_layer_destroy(s_answer_text_layer);
   scroll_layer_destroy(s_answer_scroll_layer);
   text_layer_destroy(s_answer_hint_layer);
+  heard_cancel();
+  layer_destroy(s_heard_bar_layer);
 
   text_layer_destroy(s_slot_title_layer);
   text_layer_destroy(s_slot_time_layer);
@@ -2049,6 +2157,10 @@ static void init(void) {
   s_dictation_session = dictation_session_create(QUERY_BUF_SIZE,
                                                  dictation_session_callback,
                                                  NULL);
+  // 標準の確認画面は出さない。代わりに SCREEN_HEARD で見せて自動で送る（ADR-047）
+  if (s_dictation_session) {
+    dictation_session_enable_confirmation(s_dictation_session, false);
+  }
 #endif
 
   s_window = window_create();
