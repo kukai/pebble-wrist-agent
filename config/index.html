@@ -47,9 +47,10 @@
       return m ? decodeURIComponent(m[1]) : '';
     }
 
-    var current = getParam('current');
+    // has_key=1: キーは設定済み（古いアプリは current にマスクしたキーを付けてくるが、表示しない）
+    var current = getParam('has_key') === '1' || getParam('current') !== '';
     if (current) {
-      document.getElementById('hint').textContent = '設定済み: ' + current;
+      document.getElementById('hint').textContent = 'APIキーは設定済みです（変えないときは空欄のまま保存）';
     }
 
     var returnTo = getParam('return_to') || 'pebblejs://close';
