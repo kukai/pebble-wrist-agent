@@ -754,13 +754,18 @@ static void refresh_slot_screen(void) {
   }
   text_layer_set_text(s_slot_sub_layer, sub_buf);
 
-  text_layer_set_text(s_slot_hint_layer, is_timer
-    ? "SEL:\xe4\xb8\x80\xe6\x99\x82\xe5\x81\x9c\xe6\xad\xa2/\xe5\x86\x8d\xe9\x96\x8b "
-      "\xe9\x95\xb7:\xe3\x83\xaa\xe3\x82\xbb\xe3\x83\x83\xe3\x83\x88"
-      // "SEL:一時停止/再開 長:リセット"
-    : "SEL:\xe9\x96\x8b\xe5\xa7\x8b/\xe5\x81\x9c\xe6\xad\xa2 UP:Lap DOWN:\xe4\xb8\x80\xe8\xa6\xa7 "
-      "\xe9\x95\xb7:\xe3\x83\xaa\xe3\x82\xbb\xe3\x83\x83\xe3\x83\x88");
-      // "SEL:開始/停止 UP:Lap DOWN:一覧 長:リセット"
+  // 下部ヒントは 1 行に収まる長さにする（ADR-048）。長押しと DOWN は止まっている間も効く
+  const char *hint;
+  if (!s->running) {
+    hint = is_timer
+      ? "SEL:\xe5\x86\x8d\xe9\x96\x8b \xe9\x95\xb7:\xe3\x83\xaa\xe3\x82\xbb\xe3\x83\x83\xe3\x83\x88"   // "SEL:再開 長:リセット"
+      : "SEL:\xe9\x96\x8b\xe5\xa7\x8b \xe9\x95\xb7:\xe3\x83\xaa\xe3\x82\xbb\xe3\x83\x83\xe3\x83\x88";  // "SEL:開始 長:リセット"
+  } else {
+    hint = is_timer
+      ? "SEL:\xe5\x81\x9c\xe6\xad\xa2 \xe9\x95\xb7:\xe3\x83\xaa\xe3\x82\xbb\xe3\x83\x83\xe3\x83\x88"   // "SEL:停止 長:リセット"
+      : "SEL:\xe5\x81\x9c\xe6\xad\xa2 UP:Lap DN:\xe4\xb8\x80\xe8\xa6\xa7";  // "SEL:停止 UP:Lap DN:一覧"
+  }
+  text_layer_set_text(s_slot_hint_layer, hint);
 }
 
 static void slot_select_click(ClickRecognizerRef r, void *ctx) {
@@ -864,14 +869,10 @@ static void refresh_timer_set_screen(void) {
   text_layer_set_background_color(s_tset_sec_layer, min_selected ? GColorWhite : GColorBlack);
   text_layer_set_text_color(s_tset_sec_layer, min_selected ? GColorBlack : GColorWhite);
 
-  // ヒントは編集中フィールドで SEL/BACK の行き先が変わるので都度更新する
+  // ヒントは編集中フィールドで SEL の行き先が変わるので都度更新する
   text_layer_set_text(s_tset_hint_layer, min_selected
-    ? "UP/DN:\xe5\xa2\x97\xe6\xb8\x9b SEL:\xe7\xa7\x92\xe3\x81\xb8 "
-      "BACK:\xe3\x82\xad\xe3\x83\xa3\xe3\x83\xb3\xe3\x82\xbb\xe3\x83\xab"
-      // "UP/DN:増減 SEL:秒へ BACK:キャンセル"
-    : "UP/DN:\xe5\xa2\x97\xe6\xb8\x9b SEL:\xe7\xa2\xba\xe8\xaa\x8d\xe3\x81\xb8 "
-      "BACK:\xe5\x88\x86\xe3\x81\xb8\xe6\x88\xbb\xe3\x82\x8b");
-      // "UP/DN:増減 SEL:確認へ BACK:分へ戻る"
+    ? "UP/DN:\xe5\xa2\x97\xe6\xb8\x9b SEL:\xe7\xa7\x92\xe3\x81\xb8"    // "UP/DN:増減 SEL:秒へ"
+    : "UP/DN:\xe5\xa2\x97\xe6\xb8\x9b SEL:\xe7\xa2\xba\xe8\xaa\x8d\xe3\x81\xb8");  // "UP/DN:増減 SEL:確認へ"
 }
 
 // 秒は10秒刻み（0/10/.../50）で選ぶ。
@@ -1581,8 +1582,8 @@ static int handle_timer_set(int32_t seconds, const char *label, bool set_pending
   for (int i = 0; i < SLOT_COUNT; i++) {
     if (s_slots[i].kind == SLOT_TIMER) {
       set_home_status("\xe3\x82\xbf\xe3\x82\xa4\xe3\x83\x9e\xe3\x83\xbc\xe3\x81\xaf"
-                      "1\xe3\x81\xa4\xe3\x81\xbe\xe3\x81\xa7\xe3\x81\xa7\xe3\x81\x99");
-      // UTF-8: "タイマーは1つまでです"
+                      "1\xe3\x81\xa4\xe3\x81\xbe\xe3\x81\xa7");
+      // UTF-8: "タイマーは1つまで"
       return -1;
     }
   }
@@ -1620,10 +1621,9 @@ static int handle_timer_set(int32_t seconds, const char *label, bool set_pending
 static int handle_stopwatch_start(const char *label, bool set_pending_home) {
   for (int i = 0; i < SLOT_COUNT; i++) {
     if (s_slots[i].kind == SLOT_STOPWATCH) {
-      set_home_status("\xe3\x82\xb9\xe3\x83\x88\xe3\x83\x83\xe3\x83\x97\xe3\x82\xa6"
-                      "\xe3\x82\xa9\xe3\x83\x83\xe3\x83\x81\xe3\x81\xaf"
-                      "1\xe3\x81\xa4\xe3\x81\xbe\xe3\x81\xa7\xe3\x81\xa7\xe3\x81\x99");
-      // UTF-8: "ストップウォッチは1つまでです"
+      set_home_status("\xe8\xa8\x88\xe6\xb8\xac\xe3\x81\xaf"
+                      "1\xe3\x81\xa4\xe3\x81\xbe\xe3\x81\xa7");
+      // UTF-8: "計測は1つまで"
       return -1;
     }
   }
@@ -1932,7 +1932,8 @@ static TextLayer *make_title_bar(Layer *root, GRect bounds, const char *title) {
 static TextLayer *make_bottom_hint(Layer *root, GRect bounds, const char *text) {
   TextLayer *tl = text_layer_create(GRect(0, bounds.size.h - 30, bounds.size.w, 30));
   text_layer_set_background_color(tl, GColorLightGray);
-  text_layer_set_font(tl, fonts_get_system_font(FONT_KEY_GOTHIC_14));
+  // 24px の字は 30px の帯の上下中央にほぼ収まる。幅は 200px なので、全角だけなら 10 字まで（ADR-048）
+  text_layer_set_font(tl, fonts_get_system_font(FONT_KEY_GOTHIC_24));
   text_layer_set_text_alignment(tl, GTextAlignmentCenter);
   text_layer_set_text(tl, text);
   layer_add_child(root, text_layer_get_layer(tl));
