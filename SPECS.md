@@ -488,8 +488,19 @@ UUID 変更後は設定 UI からキーを再入力すること（ADR-012 参照
 | プラットフォーム | emery    |
 | watchface      | false     |
 | enableMultiJS  | true      |
-| capabilities   | configurable |
+| capabilities   | configurable, location |
+| manifestVersion | 2（ADR-050） |
 | ビルドツール   | WAF (wscript) |
+
+### 権限（`appinfo.json` の `usesPermissions`、ADR-050）
+
+ここに書いていない通信先・機能は、Pebble アプリに止められる。通信先を足すときは `domains` にも足す。
+
+| 権限 | 必須 | 使いみち |
+|------|------|----------|
+| Internet | ○ | `api.openai.com`（回答）、`geocoding-api.open-meteo.com`・`api.open-meteo.com`（天気）、`raw.githubusercontent.com`（読み上げのモデル）、`kukai.github.io`（設定ページ） |
+| Location | − | 地名なしで天気を聞いたときの現在地 |
+| WatchMicrophone | − | 宣言だけ。まだ使っていない（音声入力は標準の Dictation） |
 
 ## 11. リソース
 

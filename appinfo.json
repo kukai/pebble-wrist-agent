@@ -5,6 +5,7 @@
   "companyName": "kukai",
   "versionLabel": "1.0.0",
   "sdkVersion": "3",
+  "manifestVersion": 2,
   "targetPlatforms": ["emery"],
   "watchapp": {
     "watchface": false
@@ -13,6 +14,32 @@
   "capabilities": [
     "configurable",
     "location"
+  ],
+  "usesPermissions": [
+    {
+      "name": "Internet",
+      "parameters": {
+        "domains": [
+          "api.openai.com",
+          "geocoding-api.open-meteo.com",
+          "api.open-meteo.com",
+          "raw.githubusercontent.com",
+          "kukai.github.io"
+        ]
+      },
+      "reason": "回答、天気、読み上げの準備、設定ページのため",
+      "required": true
+    },
+    {
+      "name": "Location",
+      "reason": "地名を言わずに天気を聞いたとき、現在地の天気を調べるため",
+      "required": false
+    },
+    {
+      "name": "WatchMicrophone",
+      "reason": "ウォッチに話した声を文字にするため",
+      "required": false
+    }
   ],
   "appKeys": {
     "KEY_QUERY": 0,
