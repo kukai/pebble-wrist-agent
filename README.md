@@ -22,6 +22,10 @@ pebble build
 pebble install --phone <phone IP>   # or: pebble install --emulator emery
 ```
 
+On install, the Pebble app asks you to allow the app's permissions: internet access to the hosts listed
+below, your location (optional), and the watch microphone (optional; not used yet, voice input still goes
+through the system dictation).
+
 Then open the app's settings in the Pebble phone app, enter your API key, and choose whether answers are
 read aloud. The key is stored only in the app's storage on your phone; the settings page does not send it
 anywhere (it is handed back to the app through `pebblejs://close`).
