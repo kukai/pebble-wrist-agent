@@ -23,22 +23,28 @@ pebble install --phone <phone IP>   # or: pebble install --emulator emery
 ```
 
 On install, the Pebble app asks you to allow the app's permissions: internet access to the hosts listed
-below, your location (optional), and the watch microphone (optional; not used yet, voice input still goes
-through the system dictation).
+below, your location (optional), and the watch microphone (optional; needed only for speech
+recognition with OpenAI, see below).
 
 Then open the app's settings in the Pebble phone app, enter your API key, and choose whether answers are
 read aloud. The key is stored only in the app's storage on your phone; the settings page does not send it
 anywhere (it is handed back to the app through `pebblejs://close`).
 
+By default, your voice is turned into text by the Pebble system dictation. In the settings you can switch to
+OpenAI's `gpt-transcribe`, which uses the same API key (billed by audio length), and add names it should
+recognize, one per line. This needs SDK 4.44 and watch firmware 4.44.3 or later.
+
 ## Where your data goes
 
-- **OpenAI** (`api.openai.com`): what you say to the watch (as text) and the recent conversation.
+- **OpenAI** (`api.openai.com`): what you say to the watch (as text) and the recent conversation. If you turn on
+  speech recognition with OpenAI, also the recording of what you say and your list of names.
 - **Open-Meteo** (`open-meteo.com`): for weather questions, the place name you asked about, or your phone's
   location if you did not name one.
 - **GitHub** (`raw.githubusercontent.com`): on first use of reading aloud, the awa-tts files (about 80 KB)
   are downloaded once from a fixed commit and checked by SHA-256.
-- **GitHub Pages** (`kukai.github.io`): the settings page. Only whether a key is set and the read-aloud
-  setting are passed in its URL, never the key.
+- **GitHub Pages** (`kukai.github.io`): the settings page. Only whether a key is set and the on/off
+  settings are passed in its URL, never the key. Your list of names is passed after `#`, which browsers do not
+  send to the server.
 
 ## Known limitations
 

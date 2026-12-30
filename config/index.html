@@ -21,6 +21,8 @@
     .toggle label { margin-bottom: 0; font-size: 15px; color: #f0f0f0; }
     .toggle input { width: 24px; height: 24px; margin: 0; }
     .note { font-size: 12px; color: #888; margin-bottom: 24px; }
+    textarea { width: 100%; height: 110px; padding: 12px; background: #2a2a2a; border: 1px solid #444;
+               border-radius: 8px; color: #f0f0f0; font-size: 15px; font-family: inherit; margin-bottom: 8px; }
   </style>
 </head>
 <body>
@@ -35,6 +37,18 @@
     <input type="checkbox" id="speak">
   </div>
   <div class="note">ウォッチのスピーカーで読み上げます。最初だけ音声合成のファイル（約80KB）をダウンロードします。</div>
+
+  <!-- 自前の音声認識に対応した版のアプリ（stt= を付けてくる）だけに出す -->
+  <div id="sttBox" style="display:none">
+    <div class="toggle">
+      <label for="stt">音声認識にOpenAIを使う</label>
+      <input type="checkbox" id="stt">
+    </div>
+    <div class="note">ウォッチに話した声をOpenAIに送り、gpt-transcribeで文字にします（同じAPIキーを使い、音声の長さに応じた料金がかかります）。オフのときは、Pebble標準の音声入力を使います。</div>
+    <label for="words">よく使う名前（1行に1つ）</label>
+    <textarea id="words" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="軽井沢&#10;Pebble Time 2"></textarea>
+    <div class="note">人名、地名、製品名など。聞き取りのヒントとしてOpenAIに送ります。スマホの中だけに保存します。</div>
+  </div>
 
   <button id="saveBtn" onclick="doSave()">保存</button>
   <button id="cancelBtn" onclick="doCancel()">キャンセル</button>
@@ -57,9 +71,21 @@
     var speakParam = getParam('speak');
     document.getElementById('speak').checked = speakParam !== '0';
 
+    var sttParam = getParam('stt');
+    if (sttParam !== '') {
+      document.getElementById('sttBox').style.display = '';
+      document.getElementById('stt').checked = sttParam === '1';
+      var words = location.hash.match(/^#words=(.*)$/);
+      document.getElementById('words').value = words ? decodeURIComponent(words[1]) : '';
+    }
+
     function doSave() {
       var key = document.getElementById('apiKey').value.trim();
       var result = { speak: document.getElementById('speak').checked };
+      if (sttParam !== '') {
+        result.stt = document.getElementById('stt').checked;
+        result.words = document.getElementById('words').value;
+      }
       if (key) result.apiKey = key;
       else if (!current) { alert('APIキーを入力してください'); return; }
       document.location = returnTo + '#' + encodeURIComponent(JSON.stringify(result));

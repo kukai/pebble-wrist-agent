@@ -58,7 +58,10 @@
     "KEY_SPEAK_TEXT": 13,
     "KEY_SPEAK_STATE": 14,
     "KEY_PCM_RX": 15,
-    "KEY_SPEAK_SPEED": 16
+    "KEY_SPEAK_SPEED": 16,
+    "KEY_STT": 17,
+    "KEY_LISTEN": 18,
+    "KEY_HEARD": 19
   },
   "resources": {
     "media": [

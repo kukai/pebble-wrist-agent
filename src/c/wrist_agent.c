@@ -23,12 +23,17 @@
 #define KEY_SPEAK_TEXT      13  // watch -> phone: 読み上げる文（表示中の回答）
 #define KEY_SPEAK_STATE     14  // phone -> watch: "prep" | "off" | "err:<理由>"
 #define KEY_SPEAK_SPEED     16  // watch -> phone: 話す速さ（百分率。125 = 1.25倍）
+// 自前の音声認識（ADR-051）
+#define KEY_STT             17  // phone -> watch: 音声入力の方式。1 = 自前、0 = 標準の Dictation
+#define KEY_LISTEN          18  // phone -> watch: "end"（話し終わり） | "nospeech" | "err:<理由>"
+#define KEY_HEARD           19  // phone -> watch: 聞き取った文
 
 #define SPEAK_FORMAT        SpeakerPcmFormat_16kHz_16bit  // 8bit の量子化の雑音を避ける（送る量は倍、ADR-044）
 #define SPEAK_VOLUME        50    // 音量の初期値（設定メニューで変更、ADR-038）
 #define SPEAK_VOLUME_STEP   10
 #define PERSIST_KEY_VOLUME  300
 #define PERSIST_KEY_SPEED   301
+#define PERSIST_KEY_STT     302   // 前回受け取った KEY_STT。起動直後、PKJS の準備前から使う
 #define SPEAK_SPEED         125   // 話す速さの初期値（百分率）
 #define INBOX_SIZE_MAX      8192  // PCM を載せるため（ADR-036 で ADR-004 の 512 を上書き）
 #define OUTBOX_SIZE_MAX     1024  // 読み上げる文（最大 512 bytes）を送るため（ADR-038）
@@ -37,6 +42,10 @@
 // 聞き取った文を見せてから自動で送るまでの時間（ADR-047）
 #define HEARD_WAIT_MS       2000
 #define HEARD_BAR_HEIGHT    10
+
+// 自前の聞き取り（ADR-051）。どちらも PKJS から何も届かないときの保険で、ふだんは PKJS が先に終える
+#define LISTEN_TIMEOUT_MS     25000  // 許可待ち・聞き取り（PKJS の上限は 15 秒）
+#define TRANSCRIBE_TIMEOUT_MS 30000  // 文字にする（PKJS は 12 秒 x 2 回）
 
 // ---------------------------------------------------------------------------
 // Buffer sizes
@@ -159,6 +168,9 @@ static const MenuRow s_home_rows[] = {
 typedef enum {
   SCREEN_HOME,
   SCREEN_HEARD,     // 聞き取った文と残り時間のバー。ANSWER のレイヤーを使い回す（ADR-047）
+  SCREEN_LISTEN,      // 自前の聞き取り中（ADR-051）。以下 3 つも ANSWER のレイヤーを使い回す
+  SCREEN_TRANSCRIBE,  // 文字にしている
+  SCREEN_STT_FAIL,    // 文字にできなかった
   SCREEN_LOADING,
   SCREEN_ANSWER,
   SCREEN_WEATHER,
@@ -247,6 +259,13 @@ static int       s_hist_view = 0;
 static char      s_answer_display[HIST_Q_SIZE + HIST_A_SIZE + 8];
 static char      s_answer_title_text[16];
 
+// 自前の聞き取り（ADR-051）
+typedef enum { ListenOff, ListenStarting, ListenOn, ListenTranscribing } ListenState;
+static ListenState s_listen;
+static AppTimer   *s_listen_timer;
+static bool        s_stt_own;     // 自前の音声認識を使う（PKJS の設定から届く）
+static char        s_stt_err[96];
+
 // 音声経由でタイマー/SWをセットした直後の応答は ANSWER でなく HOME に戻す
 static bool      s_pending_home = false;
 // 「天気」経由の応答は ANSWER でなく SCREEN_WEATHER に表示する
@@ -270,6 +289,11 @@ static void refresh_settings_screen(void);
 static void send_query(void);
 static void heard_cancel(void);
 static void refresh_heard_screen(void);
+static void start_listening(void);
+static void listen_cancel(void);
+static void refresh_listen_screen(void);
+static void refresh_transcribe_screen(void);
+static void refresh_stt_fail_screen(void);
 static void send_reset_command(void);
 static void refresh_answer_screen(void);
 static void refresh_weather_screen(void);
@@ -852,6 +876,27 @@ static void refresh_heard_screen(void) {
   // UTF-8: "聞き取り" / "SEL:送る BACK:言い直す"
 }
 
+// 聞き取り中は画面の下にシステムの「Listening」が出て下部の帯を隠すので、操作は本文に書く
+static void refresh_listen_screen(void) {
+  set_answer_style_content("\xe8\x81\x9e\xe3\x81\x8d\xe5\x8f\x96\xe3\x82\x8a", s_listen == ListenOn
+      ? "\xe8\xa9\xb1\xe3\x81\x97\xe3\x81\xa6\xe3\x81\x8f\xe3\x81\xa0\xe3\x81\x95\xe3\x81\x84\n\nSEL:\xe7\xb5\x82\xe3\x82\x8f\xe3\x82\x8b\nBACK:\xe3\x82\x84\xe3\x82\x81\xe3\x82\x8b"
+      : "\xe6\xba\x96\xe5\x82\x99\xe4\xb8\xad...", "");
+  // UTF-8: "聞き取り" / "話してください\n\nSEL:終わる\nBACK:やめる" / "準備中..."
+}
+
+static void refresh_transcribe_screen(void) {
+  set_answer_style_content("\xe8\x81\x9e\xe3\x81\x8d\xe5\x8f\x96\xe3\x82\x8a",
+      "\xe6\x96\x87\xe5\xad\x97\xe3\x81\xab\xe3\x81\x97\xe3\x81\xa6\xe3\x81\x84\xe3\x81\xbe\xe3\x81\x99...",
+      "BACK:\xe3\x82\x84\xe3\x82\x81\xe3\x82\x8b");
+  // UTF-8: "聞き取り" / "文字にしています..." / "BACK:やめる"
+}
+
+static void refresh_stt_fail_screen(void) {
+  set_answer_style_content("\xe8\x81\x9e\xe3\x81\x8d\xe5\x8f\x96\xe3\x82\x8a", s_stt_err,
+      "SEL:\xe5\x86\x8d\xe9\x80\x81 BACK:\xe8\xa8\x80\xe3\x81\x84\xe7\x9b\xb4\xe3\x81\x99");
+  // UTF-8: "聞き取り" / "SEL:再送 BACK:言い直す"
+}
+
 // ---------------------------------------------------------------------------
 // SCREEN_TIMER_SET (タイマー設定, 分秒ピッカー)
 // ---------------------------------------------------------------------------
@@ -1010,12 +1055,7 @@ static void alarm_click_config(void *ctx) {
 // Menu row callbacks
 // ---------------------------------------------------------------------------
 static void menu_row_talk(void) {
-  if (s_dictation_session) {
-    dictation_session_start(s_dictation_session);
-  } else {
-    set_home_status("\xe3\x83\x9e\xe3\x82\xa4\xe3\x82\xaf\xe9\x9d\x9e\xe5\xaf\xbe\xe5\xbf\x9c");
-    // UTF-8: "マイク非対応"
-  }
+  start_listening();
 }
 
 static void menu_item_history(void) {
@@ -1382,6 +1422,26 @@ static void heard_select_click(ClickRecognizerRef ref, void *ctx) {
 
 static void heard_back_click(ClickRecognizerRef ref, void *ctx) {
   heard_cancel();
+  start_listening();
+}
+
+static void heard_click_config(void *ctx) {
+  window_single_click_subscribe(BUTTON_ID_SELECT, heard_select_click);
+  window_single_click_subscribe(BUTTON_ID_BACK, heard_back_click);
+}
+
+// ---------------------------------------------------------------------------
+// 音声入力の開始と、自前の聞き取り（ADR-051）
+// ---------------------------------------------------------------------------
+// マイクの音声は PKJS へ流れ、話し終わりの判定と文字にする処理は PKJS（stt.js）が行う。
+// 結果は KEY_HEARD で届き、標準の Dictation と同じ SCREEN_HEARD へ進む。
+static void start_dictation(void) {
+  if (!s_dictation_session) {
+    set_home_status("\xe3\x83\x9e\xe3\x82\xa4\xe3\x82\xaf\xe9\x9d\x9e\xe5\xaf\xbe\xe5\xbf\x9c");
+    // UTF-8: "マイク非対応"
+    show_screen(SCREEN_HOME);
+    return;
+  }
   if (dictation_session_start(s_dictation_session) != DictationSessionStatusSuccess) {
     set_home_status("\xe9\x9f\xb3\xe5\xa3\xb0\xe5\x85\xa5\xe5\x8a\x9b\xe3\x82\x92\xe9\x96\x8b\xe5\xa7\x8b\xe3\x81\xa7\xe3\x81\x8d\xe3\x81\x9a");
     // UTF-8: "音声入力を開始できず"
@@ -1389,9 +1449,154 @@ static void heard_back_click(ClickRecognizerRef ref, void *ctx) {
   }
 }
 
-static void heard_click_config(void *ctx) {
-  window_single_click_subscribe(BUTTON_ID_SELECT, heard_select_click);
-  window_single_click_subscribe(BUTTON_ID_BACK, heard_back_click);
+static bool send_listen_command(const char *command) {
+  DictionaryIterator *out;
+  if (app_message_outbox_begin(&out) != APP_MSG_OK) return false;
+  dict_write_cstring(out, KEY_COMMAND, command);
+  return app_message_outbox_send() == APP_MSG_OK;
+}
+
+static void listen_timer_set(uint32_t ms, AppTimerCallback callback) {
+  if (s_listen_timer) app_timer_cancel(s_listen_timer);
+  s_listen_timer = ms ? app_timer_register(ms, callback, NULL) : NULL;
+}
+
+// 後片付けだけ。PKJS には知らせない
+static void listen_reset(void) {
+  listen_timer_set(0, NULL);
+  if (mic_stream_to_phone_is_active()) mic_stream_to_phone_stop();
+  s_listen = ListenOff;
+}
+
+// 途中でやめる。PKJS にも、ためた音声と要求を捨てさせる
+static void listen_cancel(void) {
+  if (s_listen == ListenOff) return;
+  listen_reset();
+  send_listen_command("listen_cancel");  // 届かなくても、次の聞き取りの開始で捨てられる
+}
+
+static void listen_to_home(const char *status) {
+  listen_reset();
+  set_home_status(status);
+  show_screen(SCREEN_HOME);
+}
+
+static void stt_fail(const char *reason) {
+  listen_reset();
+  snprintf(s_stt_err, sizeof(s_stt_err),
+           "\xe6\x96\x87\xe5\xad\x97\xe3\x81\xab\xe3\x81\xa7\xe3\x81\x8d\xe3\x81\x9a\n\n%s", reason);
+  // UTF-8: "文字にできず\n\n%s"
+  show_screen(SCREEN_STT_FAIL);
+}
+
+static void transcribe_timeout(void *ctx) {
+  s_listen_timer = NULL;
+  send_listen_command("listen_cancel");
+  stt_fail("no reply");
+}
+
+static void enter_transcribe(void) {
+  if (mic_stream_to_phone_is_active()) mic_stream_to_phone_stop();
+  s_listen = ListenTranscribing;
+  listen_timer_set(TRANSCRIBE_TIMEOUT_MS, transcribe_timeout);
+  show_screen(SCREEN_TRANSCRIBE);
+}
+
+static void listen_timeout(void *ctx) {
+  s_listen_timer = NULL;
+  listen_cancel();
+  listen_to_home("\xe8\x81\x9e\xe3\x81\x8d\xe5\x8f\x96\xe3\x82\x8a\xe3\x81\x8c\xe4\xb8\xad\xe6\x96\xad");
+  // UTF-8: "聞き取りが中断"
+}
+
+static void mic_started(void *ctx) {
+  if (s_listen != ListenStarting) return;
+  s_listen = ListenOn;
+  refresh_listen_screen();
+  light_enable_interaction();
+}
+
+// アプリが自分で止めたとき以外に呼ばれる
+static void mic_stopped(MicStreamStopReason reason, void *ctx) {
+  if (s_listen != ListenStarting && s_listen != ListenOn) return;
+  bool refused = s_listen == ListenStarting && reason == MicStreamStopReasonPhone;
+  APP_LOG(APP_LOG_LEVEL_WARNING, "mic stopped: %d", (int)reason);
+  listen_cancel();
+  listen_to_home(refused
+      ? "\xe3\x83\x9e\xe3\x82\xa4\xe3\x82\xaf\xe3\x81\xae\xe8\xa8\xb1\xe5\x8f\xaf\xe3\x82\x92\xe7\xa2\xba\xe8\xaa\x8d"
+      : "\xe8\x81\x9e\xe3\x81\x8d\xe5\x8f\x96\xe3\x82\x8a\xe3\x81\x8c\xe4\xb8\xad\xe6\x96\xad");
+  // UTF-8: "マイクの許可を確認" / "聞き取りが中断"
+}
+
+static void start_listening(void) {
+  if (s_stt_own) {
+    listen_cancel();
+    speak_stop();
+    s_listen = ListenStarting;
+    MicStreamStartResult result = mic_stream_to_phone_start((MicStreamHandlers){
+      .started = mic_started,
+      .stopped = mic_stopped,
+    }, NULL);
+    if (result == MicStreamStartOk) {
+      listen_timer_set(LISTEN_TIMEOUT_MS, listen_timeout);
+      show_screen(SCREEN_LISTEN);
+      return;
+    }
+    // 古いファームウェア、スマホと未接続など。標準の音声入力に任せる
+    APP_LOG(APP_LOG_LEVEL_WARNING, "mic start: %d", (int)result);
+    s_listen = ListenOff;
+  }
+  start_dictation();
+}
+
+static void handle_listen_message(const char *msg) {
+  if (s_listen == ListenOff) return;  // やめたあとに届いた
+  if (strcmp(msg, "end") == 0) {
+    if (s_listen != ListenTranscribing) enter_transcribe();
+  } else if (strcmp(msg, "nospeech") == 0) {
+    listen_to_home("\xe5\xa3\xb0\xe3\x82\x92\xe8\x81\x9e\xe3\x81\x8d\xe5\x8f\x96\xe3\x82\x8c\xe3\x81\x9a");
+    // UTF-8: "声を聞き取れず"
+  } else if (strncmp(msg, "err:", 4) == 0) {
+    stt_fail(msg + 4);
+  }
+}
+
+static void handle_heard(const char *text) {
+  if (s_listen == ListenOff) return;
+  listen_reset();
+  strncpy(s_query_buf, text, QUERY_BUF_SIZE - 1);
+  s_query_buf[QUERY_BUF_SIZE - 1] = '\0';
+  heard_start();
+}
+
+static void listen_select_click(ClickRecognizerRef ref, void *ctx) {
+  if (s_listen != ListenOn) return;
+  if (send_listen_command("listen_end")) enter_transcribe();  // 送れなければ、話し終わりの判定に任せる
+}
+
+static void listen_back_click(ClickRecognizerRef ref, void *ctx) {
+  show_screen(SCREEN_HOME);  // show_screen() が聞き取りを取り消す
+}
+
+static void listen_click_config(void *ctx) {
+  window_single_click_subscribe(BUTTON_ID_SELECT, listen_select_click);
+  window_single_click_subscribe(BUTTON_ID_BACK, listen_back_click);
+}
+
+// 同じ音声をもう一度送る
+static void stt_fail_select_click(ClickRecognizerRef ref, void *ctx) {
+  if (send_listen_command("listen_retry")) enter_transcribe();
+}
+
+// 自前の認識が使えないときなので、言い直しは標準の音声入力で開く
+static void stt_fail_back_click(ClickRecognizerRef ref, void *ctx) {
+  show_screen(SCREEN_HOME);
+  start_dictation();
+}
+
+static void stt_fail_click_config(void *ctx) {
+  window_single_click_subscribe(BUTTON_ID_SELECT, stt_fail_select_click);
+  window_single_click_subscribe(BUTTON_ID_BACK, stt_fail_back_click);
 }
 
 // HOME: menu_layer_set_click_config_onto_window() が上書きする Click Config
@@ -1434,6 +1639,7 @@ static void home_click_config_provider(void *context) {
 // ---------------------------------------------------------------------------
 static void show_screen(Screen screen) {
   speak_stop();  // 画面が変わったら読み上げを止める（ADR-036）
+  if (screen != SCREEN_LISTEN && screen != SCREEN_TRANSCRIBE) listen_cancel();  // 聞き取り中も同じ（ADR-051）
   heard_cancel();  // 聞き取りの確認中に別の画面（タイマー満了など）へ移ったら、送らない（ADR-047）
   s_current_screen = screen;
   hide_all_screens();
@@ -1465,6 +1671,29 @@ static void show_screen(Screen screen) {
       layer_set_hidden(text_layer_get_layer(s_answer_hint_layer), false);
       layer_set_hidden(s_heard_bar_layer, false);
       window_set_click_config_provider(s_window, heard_click_config);
+      break;
+
+    case SCREEN_LISTEN:
+      refresh_listen_screen();
+      layer_set_hidden(text_layer_get_layer(s_answer_title_layer), false);
+      layer_set_hidden(scroll_layer_get_layer(s_answer_scroll_layer), false);
+      window_set_click_config_provider(s_window, listen_click_config);
+      break;
+
+    case SCREEN_TRANSCRIBE:
+      refresh_transcribe_screen();
+      layer_set_hidden(text_layer_get_layer(s_answer_title_layer), false);
+      layer_set_hidden(scroll_layer_get_layer(s_answer_scroll_layer), false);
+      layer_set_hidden(text_layer_get_layer(s_answer_hint_layer), false);
+      window_set_click_config_provider(s_window, listen_click_config);
+      break;
+
+    case SCREEN_STT_FAIL:
+      refresh_stt_fail_screen();
+      layer_set_hidden(text_layer_get_layer(s_answer_title_layer), false);
+      layer_set_hidden(scroll_layer_get_layer(s_answer_scroll_layer), false);
+      layer_set_hidden(text_layer_get_layer(s_answer_hint_layer), false);
+      window_set_click_config_provider(s_window, stt_fail_click_config);
       break;
 
     case SCREEN_LOADING:
@@ -1821,6 +2050,16 @@ static void inbox_received_handler(DictionaryIterator *iter, void *ctx) {
   }
   if (pcm_player_handle_message(iter)) return;
 
+  Tuple *stt_tuple = dict_find(iter, KEY_STT);
+  if (stt_tuple) {
+    s_stt_own = stt_tuple->value->int32 != 0;
+    persist_write_int(PERSIST_KEY_STT, s_stt_own ? 1 : 0);
+  }
+  Tuple *listen_tuple = dict_find(iter, KEY_LISTEN);
+  if (listen_tuple) handle_listen_message(listen_tuple->value->cstring);
+  Tuple *heard_tuple = dict_find(iter, KEY_HEARD);
+  if (heard_tuple) handle_heard(heard_tuple->value->cstring);
+
   Tuple *resp_tuple   = dict_find(iter, KEY_RESPONSE);
   Tuple *status_tuple = dict_find(iter, KEY_STATUS);
   Tuple *timer_tuple  = dict_find(iter, KEY_TIMER_SET);
@@ -1891,6 +2130,7 @@ static void outbox_failed_handler(DictionaryIterator *iter, AppMessageResult rea
   }
   Tuple *cmd = dict_find(iter, KEY_COMMAND);
   if (cmd && strcmp(cmd->value->cstring, "speak_stop") == 0) return;
+  if (cmd && strcmp(cmd->value->cstring, "listen_cancel") == 0) return;
 
   snprintf(s_status_buf, sizeof(s_status_buf), "outbox err %d", (int)reason);
   set_home_status(s_status_buf);
@@ -2134,6 +2374,7 @@ static void init(void) {
     int32_t v = persist_read_int(PERSIST_KEY_SPEED);
     if (v >= 50 && v <= 200) s_speed = (uint8_t)v;
   }
+  if (persist_exists(PERSIST_KEY_STT)) s_stt_own = persist_read_int(PERSIST_KEY_STT) == 1;
 
   app_message_register_inbox_received(inbox_received_handler);
   app_message_register_outbox_failed(outbox_failed_handler);
@@ -2185,6 +2426,7 @@ static void init(void) {
 }
 
 static void deinit(void) {
+  listen_cancel();
   pcm_player_deinit();
   if (s_speak_light) light_enable(false);
   stop_alarm_vibration();
