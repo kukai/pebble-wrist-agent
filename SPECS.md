@@ -414,8 +414,9 @@ Watch → Phone: { KEY_COMMAND: "speak_stop" }        （画面を離れたと�
 | 項目           | 値                                              |
 |----------------|-------------------------------------------------|
 | エンドポイント | `https://api.openai.com/v1/chat/completions`    |
-| モデル         | `gpt-4o-mini`                                   |
-| max_tokens     | 400（回答と「よみ:」の行。12 章）                 |
+| モデル         | `gpt-6-luna`（ADR-049）                          |
+| max_completion_tokens | 400（回答と「よみ:」の行。12 章）          |
+| reasoning_effort | `none`（tools を Chat Completions で使う条件） |
 | タイムアウト   | 15,000 ms                                       |
 | system 指示    | "You are a helpful assistant on a smartwatch. Answer concisely in plain text. Do not use emoji or Markdown." + 今日の日付 + 「よみ:」の行の書き方（12 章） |
 | リトライ       | NACK 時 500 ms 後に 1 回再送（sendWithRetry）   |
