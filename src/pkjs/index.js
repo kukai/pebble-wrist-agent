@@ -1,9 +1,5 @@
 // WristAgent companion JS - OpenAI API integration and conversation history management
 
-// ===== API KEY (hardcoded for testing) =====
-var HARDCODED_API_KEY = ''; // ← ここに sk-... を記入
-// ===========================================
-
 var KEY_QUERY           = 0;
 var KEY_RESPONSE        = 1;
 var KEY_STATUS          = 2;
@@ -625,9 +621,8 @@ function runCompletion(apiKey, extraMessages, round) {
 function handleQuery(text) {
   console.log('[WA] handleQuery len=' + text.length);
 
-  var lsKey = localStorage.getItem('openai_api_key');
-  console.log('[WA] ls_key=' + (lsKey ? lsKey.substring(0, 7) + '...' : 'null'));
-  var apiKey = HARDCODED_API_KEY || lsKey;
+  var apiKey = localStorage.getItem('openai_api_key');
+  console.log('[WA] ls_key=' + (apiKey ? apiKey.substring(0, 7) + '...' : 'null'));
   if (!apiKey) {
     sendStatus('error:no_api_key');
     return;
@@ -684,14 +679,12 @@ Pebble.addEventListener('appmessage', function(e) {
 
 Pebble.addEventListener('showConfiguration', function() {
   console.log('[WA] showConfiguration fired');
-  var apiKey = localStorage.getItem('openai_api_key') || '';
-  var masked = apiKey
-    ? apiKey.substring(0, 7) + '****...' + apiKey.slice(-4)
-    : '';
+  // キーそのものは URL に載せない（設定ページのサーバーに届くため）。設定済みかどうかだけ渡す
+  var hasKey = !!localStorage.getItem('openai_api_key');
   var url = 'https://kukai.github.io/pebble-wrist-agent/config/' +
-            '?v=8' +
+            '?v=9' +
             '&return_to=' + encodeURIComponent('pebblejs://close') +
-            '&current=' + encodeURIComponent(masked) +
+            '&has_key=' + (hasKey ? '1' : '0') +
             '&speak=' + (speakEnabled() ? '1' : '0');
   console.log('[WA] openURL called');
   Pebble.openURL(url);
