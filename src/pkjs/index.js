@@ -18,21 +18,36 @@ var KEY_PCM_CREDIT      = 9;
 var KEY_PCM_TOTAL       = 10;
 var KEY_PCM_CHUNK       = 11;
 var KEY_PCM_END         = 12;
+var KEY_PCM_RX          = 15;  // watch -> phone: ここまで受け取ったバイト数（ADR-042）
 // ADR-038
 var KEY_SPEAK_TEXT      = 13;   // watch -> phone: 読み上げる文（表示中の回答）
 var KEY_SPEAK_STATE     = 14;   // phone -> watch: 'prep' | 'off' | 'err:<理由>'
+var KEY_SPEAK_SPEED     = 16;   // watch -> phone: 話す速さ（百分率。125 = 1.25倍）
 
-// 音声合成は PKJS の中の chibi-tts（ADR-037、SPECS.md 12 章）。オン・オフは設定ページ（既定はオン）。
+// 音声合成は PKJS の中の awa-tts（ADR-044、SPECS.md 12 章）。オン・オフは設定ページ（既定はオン）。
 var SPEAK_SETTING = 'speak_enabled';  // '0' ならオフ。未設定はオン
 
-var chibiTts = require('./chibi_tts');
+var awaTts = require('./awa_tts');
+var speechText = require('./speech_text');
 var createSender = require('./pcm_sender').createSender;
 var pcmSender = createSender({ Total: KEY_PCM_TOTAL, Chunk: KEY_PCM_CHUNK, End: KEY_PCM_END });
 var lastAnswer = '';     // ウォッチに最後に送った回答（読み上げる文）
+var lastReading = '';    // その回答のひらがなの読み（LLMが「よみ:」の行で返す。' はアクセント）
 var speakRequest = 0;    // 要求ごとに増やし、古い応答を捨てる
 
 var conversationHistory = [
-  { role: 'system', content: 'You are a helpful assistant on a smartwatch. Answer concisely.' }
+  { role: 'system', content: 'You are a helpful assistant on a smartwatch. Answer concisely in plain text. Do not use emoji or Markdown.' +
+    ' In the answer, write every number with the digits 0-9, never with kanji numerals (12度, not 十二度).' +
+    ' After the answer, add one last line that starts with "よみ:" and gives the whole answer in hiragana, with a' +
+    ' space after each phrase, and numbers, units and symbols written out in hiragana; keep 、 。 and ？.' +
+    " Mark the Tokyo pitch accent: put ' right after the mora where the pitch falls; a phrase with no fall gets no mark." +
+    ' Write a noun followed by する (セットしました, 開始します) as two phrases with a space, and mark each.' +
+    ' In that line, read a decimal point as てん (3.9 → さんてんきゅう), a minus sign as まいなす (-2 → まいなすに),' +
+    ' 7 as なな, km/h as きろ and m/s as めーとる; never leave digits or symbols in it.' +
+    ' Always add that line, also when you answer after using a tool. Put nothing after that line. Example:\n' +
+    '今日は東京へ行きます。最高気温は12℃です。傘はいりますか？5分のタイマーをセットしました。\n' +
+    "よみ: きょ'うは とうきょうへ いきま'す。さいこうき'おんは じゅうに'どです。か'さは いりま'すか？" +
+    "ご'ふんの た'いまーを せ'っと しま'した。" }
 ];
 var MAX_HISTORY = 10;
 
@@ -83,10 +98,112 @@ function sendStatus(msg) {
   sendWithRetry(dict, 'status');
 }
 
-function sendResponse(text) {
+// 回答から「よみ:」以降を外し、表示する文と読みに分ける。LLMは行頭でなく文の途中や括弧の中、
+// 「読み:」「ヨミ:」と書くこともあるので、最後に現れた印から後ろをすべて読みとみなす。
+var READING_MARK = /[\(\uff08\[\u3010]?[ \t]*(?:\u3088\u307f|\u8aad\u307f|\u30e8\u30df)[ \t]*[:\uff1a]/g;
+function splitReading(reply) {
+  var m, last = null;
+  READING_MARK.lastIndex = 0;
+  while ((m = READING_MARK.exec(reply)) !== null) last = m;
+  if (!last) return { text: reply, reading: '' };
+  var reading = reply.substring(last.index + last[0].length)
+    .replace(/[\)\uff09\]\u3011]\s*$/, '').replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '');
+  // 本文の「読み:」（「新宿の読み: しんじゅく」など）を読みの行と取り違えないよう、印が行頭か文の終わりの
+  // 後ろにあり、後ろがほぼ かな（漢字が 1 割以下）のときだけ読みの行とみなす
+  var before = reply.substring(0, last.index).replace(/[ \t]+$/, '');
+  var kanji = (reading.match(/[\u3400-\u9fff\uf900-\ufaff]/g) || []).length;
+  if (!reading.length || kanji * 10 > reading.length ||
+      (before.length && !/[\n\u3002\uff01\uff1f.!?\)\uff09]$/.test(before))) {
+    return { text: reply, reading: '' };
+  }
+  return { text: reply.substring(0, last.index).replace(/\s+$/, ''), reading: reading };
+}
+
+// 表示した回答ごとの読み。会話履歴から読み上げるときにも使う（ウォッチの履歴は5件まで）。
+var readings = [];
+function rememberReading(text, reading) {
+  if (!reading) return;
+  readings.push({ text: text, reading: reading });
+  while (readings.length > 10) readings.shift();
+}
+function readingFor(text) {
+  for (var i = readings.length - 1; i >= 0; i--) {
+    if (readings[i].text === text) return readings[i].reading;
+  }
+  // ウォッチの履歴は回答を 511 バイトで切る。切られた長さのときだけ、同じ回答の頭なら同じ読みを使う
+  if (!text || unescape(encodeURIComponent(text)).length < 480) return '';
+  for (var j = readings.length - 1; j >= 0; j--) {
+    if (readings[j].text.indexOf(text) === 0) return readings[j].reading;
+  }
+  return '';
+}
+
+// 句の終わりの は・へ・を を発音どおりに直す（awa-tts はカナを書かれたとおりに読む）。
+// 読みは句ごとに空白で区切らせているので、空白・句読点・末尾の前の は・へ は助詞とみなす。
+// アクセントの印 ' が助詞の後ろに付くこともあるので、印をはさんでも句の終わりとみなす。
+var PHRASE_END = "(?='?(?:[\\s\\u3001\\u3002\\uff01\\uff1f!?]|$))";
+function spokenReading(r) {
+  return r
+    .replace(/[\u2018\u2019\uff07\u00b4`]/g, "'")                           // 全角などの ' をそろえる
+    // ー・ん・っ のあとは下がり目にならないので、印を1拍前へ戻す（たいまー' → たいま'ー）
+    .replace(/([\u3041-\u3096\u30a1-\u30fa][\u3083\u3085\u3087\u30e3\u30e5\u30e7]?)([\u30fc\u3093\u30f3\u3063\u30c3])'/g, "$1'$2")
+    .replace(new RegExp('\u306f' + PHRASE_END, 'g'), '\u308f')   // は → わ
+    .replace(new RegExp('\u30cf' + PHRASE_END, 'g'), '\u30ef')   // ハ → ワ
+    .replace(new RegExp('\u3078' + PHRASE_END, 'g'), '\u3048')   // へ → え
+    .replace(new RegExp('\u30d8' + PHRASE_END, 'g'), '\u30a8')   // ヘ → エ
+    .replace(/\u3092/g, '\u304a').replace(/\u30f2/g, '\u30aa')           // を・ヲ → お・オ
+    .replace(/[^\s\u3001\u3002\uff01\uff1f!?]+/g, function (p) { return markEnding(dictAccent(p)); });
+}
+
+// よく使う言葉は、LLM の印より Open JTalk の辞書から作った表を優先する（ADR-045、tools/accent/gen_dict.py）。
+// 句の頭が表の言葉で、そのあとが助詞などのときだけ置き換える（「あめ」が「あめりか」に当たらないように）。
+var ACCENT = require('./accent_dict');
+var ACCENT_KEYS = Object.keys(ACCENT).sort(function (a, b) { return b.length - a.length; });
+var AFTER_WORD = /^(?:$|の|が|わ|お|に|え|で|と|も|や|か|ね|よ|から|まで|より|だ|じゃ|って|など|ごろ|くらい|ぐらい)/;
+function dictAccent(phrase) {
+  var plain = phrase.replace(/'/g, '');
+  for (var i = 0; i < ACCENT_KEYS.length; i++) {
+    var k = ACCENT_KEYS[i];
+    if (plain.indexOf(k) !== 0) continue;
+    var rest = plain.substring(k.length);
+    if (!AFTER_WORD.test(rest)) continue;
+    var word = ACCENT[k];
+    // 表の言葉に下がり目があれば、句の下がり目はそこだけ。平らな言葉なら、うしろの LLM の印は残す
+    if (word.indexOf("'") >= 0) return word + rest;
+    var tail = phrase, n = 0;
+    while (n < k.length) { if (tail.charAt(0) !== "'") n++; tail = tail.substring(1); }
+    return word + tail.replace(/^'/, '');
+  }
+  return phrase;
+}
+
+// 印のない句で、決まった語尾にアクセントの印を付ける（awa-tts は辞書を持たず、印のない句は平らに読む）。
+// 長いものから順に見る。印が1つでもある句は LLM の印を信じて、そのままにする。
+var ENDINGS = [
+  ['ましょう', "ましょ'う"], ['でしょう', "でしょ'う"], ['ませんでした', "ませ'んでした"],
+  ['ました', "ま'した"], ['ません', "ませ'ん"], ['でした', "で'した"], ['ます', "ま'す"], ['です', "で'す"],
+  ['マショウ', "マショ'ウ"], ['デショウ', "デショ'ウ"], ['マセンデシタ', "マセ'ンデシタ"],
+  ['マシタ', "マ'シタ"], ['マセン', "マセ'ン"], ['デシタ', "デ'シタ"], ['マス', "マ'ス"], ['デス', "デ'ス"]
+];
+function markEnding(phrase) {
+  if (phrase.indexOf("'") >= 0) return phrase;
+  for (var i = 0; i < ENDINGS.length; i++) {
+    var e = ENDINGS[i][0];
+    var at = phrase.length - e.length;
+    if (at >= 0 && phrase.substring(at) === e) return phrase.substring(0, at) + ENDINGS[i][1];
+  }
+  return phrase;
+}
+
+function sendResponse(text, reading) {
   var dict = {};
-  lastAnswer = text.substring(0, 500);
+  // LLM が読みに数字や記号を残すこともあるので、かなにしてから、かな以外を落とす
+  lastReading = spokenReading(awaTts.numbersToKana(speechText.spoken(reading || '')))
+    .replace(/[^\u3040-\u30ff\u3001\u3002\uff01\uff1f!?' ]/g, '').substring(0, 500);
+  // 絵文字はウォッチの字体で豆腐になり、awa-tts も読めないので送る前に除く（ADR-040）
+  lastAnswer = speechText.stripEmoji(text).replace(/\u2103/g, '度').substring(0, 500);
   dict[KEY_RESPONSE] = lastAnswer;
+  rememberReading(lastAnswer, lastReading);
   sendWithRetry(dict, 'response');
 }
 
@@ -119,78 +236,64 @@ function speakEnabled() {
   return localStorage.getItem(SPEAK_SETTING) !== '0';
 }
 
-// 文ごとに合成し、1 文目ができたら送り始める。合成中は JS が止まるので 1 文ずつ区切る。
-// iOS は裏に回ったアプリのタイマーを止めるので、次の文の合成はタイマーだけに頼らず、
-// ウォッチとのやり取り（チャンクの受領・クレジット）のたびにも進める（ADR-039）。
-// 合成に失敗した文は飛ばす（ADR-038）。
+// 全文を 1 回の処理の中で文ごとに合成し、できた音はその場で送る列に積む（ADR-043）。
+// iOS は Pebble アプリが裏に回ると PKJS をほとんど動かさず、送信の ack やウォッチからの
+// メッセージも前面に戻るまで処理されない。依頼を受けた 1 回の処理で合成と送信の依頼を済ませ、
+// 送るのは Pebble アプリ本体に任せる。合成に失敗した文は飛ばす（ADR-038）。
 function speakPieces(id, pieces, format, chunkMax, credit) {
-  var index = 0;
   var started = false;
-  var busy = false;
   var lastError = '';
-
-  function pump() {
-    if (id !== speakRequest || busy) return;
-    if (index >= pieces.length) {
-      if (started) {
-        pcmSender.end();
-      } else {
-        endSpeech('no audio: ' + lastError, 'err:synth');
-      }
-      index = pieces.length + 1;  // 一度だけ
-      return;
-    }
-    if (index > pieces.length) return;
-    busy = true;
-    sendSpeakState('synth:' + (index + 1) + '/' + pieces.length);
+  for (var i = 0; i < pieces.length; i++) {
+    if (id !== speakRequest) return;
+    sendSpeakState('synth:' + (i + 1) + '/' + pieces.length);
     var pcm = null;
     try {
-      pcm = chibiTts.synth(pieces[index], format);
+      pcm = awaTts.synth(pieces[i], format);
     } catch (e) {
       lastError = String(e && e.message || e).substring(0, 60);
-      console.log('[WA] synth failed, skipped: "' + pieces[index] + '" ' + lastError);
+      console.log('[WA] synth failed, skipped: "' + pieces[i] + '" ' + lastError);
     }
-    busy = false;
-    if (id !== speakRequest) return;
-    index++;
-    if (pcm && pcm.length) {
-      if (!started) {
-        started = true;
-        pcmSender.stream(pcm, {
-          chunkMax: chunkMax,
-          credit: credit,
-          onProgress: pump,
-          onDone: function(stat) { console.log('[WA] speech sent: ' + stat); },
-          onError: function(msg) { endSpeech(msg, 'err:send'); }
-        });
-      } else {
-        pcmSender.append(pcm);
-      }
-    }
+    if (!pcm || !pcm.length) continue;
     if (!started) {
-      pump();  // まだ 1 文も送れていなければ、タイマーを待たずに次の文へ
-      return;
+      started = true;
+      pcmSender.stream(pcm, {
+        chunkMax: chunkMax,
+        credit: credit,
+        onDone: function(stat) { console.log('[WA] speech queued: ' + stat); },
+        onError: function(msg) { endSpeech(msg, 'err:send'); }
+      });
+    } else {
+      pcmSender.append(pcm);
     }
-    setTimeout(pump, 0);  // 前面ならすぐ次へ。裏で止まっても上の onProgress で進む
   }
-  pump();
+  if (id !== speakRequest) return;
+  if (!started) {
+    endSpeech('no audio: ' + lastError, 'err:synth');
+    return;
+  }
+  pcmSender.end();
 }
 
 // text はウォッチが送ってきた表示中の回答。古いウォッチ側からは来ないので、最後の回答で代える。
-function handleSpeak(format, chunkMax, credit, text) {
+function handleSpeak(format, chunkMax, credit, text, speed) {
   var id = ++speakRequest;
+  if (speed) awaTts.setSpeed(speed / 100);
   if (!speakEnabled()) {
     endSpeech('off', 'off');
     return;
   }
-  var pieces = chibiTts.sentences(text || lastAnswer || '');
+  // 表示中の回答の、LLMの読み(ひらがな)を読む。awa-tts の小さな読みモデルは地名や熟語をよく誤るので、
+  // 読みが見つからない古い回答だけ文のまま読む
+  var shown = text || lastAnswer || '';
+  var reading = readingFor(shown);
+  var pieces = speechText.sentences(reading || shown);
   if (!pieces.length) {
     endSpeech('no text', 'err:text');
     return;
   }
   // 初回はモデルの準備（保存があれば読み込み、なければダウンロード）を待ってから話す
-  if (!chibiTts.ready()) sendSpeakState('prep');
-  chibiTts.prepare(function(err) {
+  if (!awaTts.ready()) sendSpeakState('prep');
+  awaTts.prepare(function(err) {
     if (id !== speakRequest) return;
     if (err) {
       endSpeech(err, err.indexOf('download') === 0 ? 'err:download' : 'err:load');
@@ -456,7 +559,7 @@ function buildMessages(extraMessages) {
 function runCompletion(apiKey, extraMessages, round) {
   var body = JSON.stringify({
     model: 'gpt-4o-mini',
-    max_tokens: 200,
+    max_tokens: 400,  // 回答とその読み
     messages: buildMessages(extraMessages),
     tools: OPENAI_TOOLS
   });
@@ -484,10 +587,11 @@ function runCompletion(apiKey, extraMessages, round) {
           executeToolCalls(msg, apiKey, extraMessages, round);
           return;
         }
-        var reply = msg.content || '';
-        console.log('[WA] reply len=' + reply.length);
-        addToHistory('assistant', reply);
-        sendResponse(reply);
+        var parts = splitReading(msg.content || '');
+        console.log('[WA] reply len=' + parts.text.length + ' reading len=' + parts.reading.length);
+        // 履歴には「よみ:」の行も残す（モデルが前の回答を見て読みの行を省くようにならないよう）
+        addToHistory('assistant', msg.content || '');
+        sendResponse(parts.text, parts.reading);
       } catch (err) {
         console.log('[WA] parse error: ' + err);
         sendStatus('error:parse_fail');
@@ -539,7 +643,7 @@ Pebble.addEventListener('ready', function() {
   console.log('[WA] ready. ls_key=' + (stored ? stored.substring(0, 7) + '...(len=' + stored.length + ')' : 'null'));
   // 読み上げがオンなら、最初の回答より前にモデルを用意しておく（起動直後の通信と重ならないよう少し待つ）
   if (speakEnabled()) {
-    setTimeout(function() { chibiTts.prepare(); }, 3000);
+    setTimeout(function() { awaTts.prepare(); }, 3000);
   }
 });
 
@@ -551,12 +655,16 @@ Pebble.addEventListener('appmessage', function(e) {
   var command = payload[KEY_COMMAND] !== undefined ? payload[KEY_COMMAND] : payload.KEY_COMMAND;
   var speak   = payloadValue(payload, KEY_SPEAK, 'KEY_SPEAK');
   var credit  = payloadValue(payload, KEY_PCM_CREDIT, 'KEY_PCM_CREDIT');
+  var rx      = payloadValue(payload, KEY_PCM_RX, 'KEY_PCM_RX');
 
   if (speak !== undefined) {
     handleSpeak(speak, payloadValue(payload, KEY_PCM_CHUNK_MAX, 'KEY_PCM_CHUNK_MAX'), credit,
-      payloadValue(payload, KEY_SPEAK_TEXT, 'KEY_SPEAK_TEXT'));
-  } else if (credit !== undefined) {
-    pcmSender.addCredit(credit);
+      payloadValue(payload, KEY_SPEAK_TEXT, 'KEY_SPEAK_TEXT'),
+      payloadValue(payload, KEY_SPEAK_SPEED, 'KEY_SPEAK_SPEED'));
+  } else {
+    // 受領を先に。ウォッチは 1 通に受領とクレジットをまとめて送ることがある（ADR-042）
+    if (rx !== undefined) pcmSender.receipt(rx);
+    if (credit !== undefined) pcmSender.addCredit(credit);
   }
 
   if (command === 'speak_stop') {
@@ -601,7 +709,7 @@ Pebble.addEventListener('webviewclosed', function(e) {
     if (config.speak !== undefined) {
       localStorage.setItem(SPEAK_SETTING, config.speak ? '1' : '0');
       console.log('[WA] speak ' + (config.speak ? 'on' : 'off'));
-      if (config.speak) chibiTts.prepare();
+      if (config.speak) awaTts.prepare();
     }
     if (config.apiKey) {
       console.log('[WA] writing key prefix=' + config.apiKey.substring(0, 7));

@@ -2,19 +2,17 @@
 // ES5 only. Brought over from a separate test app (Speaker Test).
 //
 // The watch (pcm_player.c) grants credit: an initial amount in its request and
-// more as its ring buffer frees space. The sender never has more bytes in
-// flight than the credit allows, and sends one message at a time.
+// more as its ring buffer frees space. Chunks go one at a time, each after the
+// last is acked, and a nacked chunk is sent again, so the audio has no gaps.
 //
 //   var sender = createSender({ Total: 'Total', Chunk: 'Chunk', End: 'End', Stat: 'Stat' });
 //   sender.start(bytes, { chunkMax: n, credit: n, stat: 'text', onDone: fn(stat), onError: fn(msg) });
 //   sender.stream(firstBytes, opts); sender.append(bytes); ...; sender.end();   // pieces as they are made
 //   sender.addCredit(n);   // on each Credit message from the watch
+//   sender.receipt(n);     // on each receipt (bytes received so far) from the watch
 //   sender.cancel();
 //
 // Keys are the names (messageKeys) or numbers (appKeys) the app uses.
-
-var MAX_RETRIES = 3;
-var RETRY_MS = 100;
 
 function now() {
   return new Date().getTime();
@@ -25,23 +23,28 @@ function createSender(keys) {
 
   function finish(r) {
     var ms = Math.max(1, now() - r.t0);
-    var kbps = Math.round(r.sentBytes / ms * 10) / 10;
-    var stat = (r.stat ? r.stat + ' | ' : '') + 'send ' + ms + 'ms ' + kbps + 'kB/s chunk ' + r.chunkMax;
+    var kbps = Math.round(r.queuedBytes / ms * 10) / 10;
+    var stat = (r.stat ? r.stat + ' | ' : '') + 'queued ' + ms + 'ms ' + kbps + 'kB/s chunk ' + r.chunkMax +
+      (r.nacks ? ' nack ' + r.nacks : '');
     var dict = {};
     dict[keys.End] = 1;
     if (keys.Stat !== undefined) dict[keys.Stat] = stat.substring(0, 90);
-    run = null;
+    r.finished = true;
     Pebble.sendAppMessage(dict);
     if (r.onDone) r.onDone(stat);
   }
 
-  function fail(r, msg) {
-    if (run === r) run = null;
-    if (r.onError) r.onError(msg);
+  function noteAcked(r, n) {
+    if (n > r.ackedBytes) r.ackedBytes = n;
   }
 
-  function sendNext(r) {
-    if (run !== r || r.sending || !r.started) return;
+  // One chunk in flight at a time, in order: the next goes when the last is acked. A nack sends
+  // the same chunk again (up to MAX_TRIES), so no audio is skipped and nothing arrives out of order.
+  // Retries go out at once, not on a timer: timers may not fire while the app is in the background.
+  var MAX_TRIES = 4;
+
+  function pump(r) {
+    if (run !== r || r.finished || r.inFlight) return;
     while (r.queue.length && r.qOffset >= r.queue[0].length) {
       r.queue.shift();
       r.qOffset = 0;
@@ -52,31 +55,38 @@ function createSender(keys) {
     }
     var piece = r.queue[0];
     var len = Math.min(r.chunkMax, piece.length - r.qOffset);
-    if (r.credit < len) {
-      r.waiting = true;  // resumes in addCredit()
-      return;
-    }
-    r.waiting = false;
-    r.sending = true;
+    if (r.credit < len) return;  // resumes in addCredit()
     var dict = {};
     dict[keys.Chunk] = Array.prototype.slice.call(piece.subarray(r.qOffset, r.qOffset + len));
+    if (!r.totalSent) {
+      // The watch uses Total only for its statistics; for a stream it is the first piece's length.
+      dict[keys.Total] = r.firstLength;
+      if (keys.Stat !== undefined && r.stat) dict[keys.Stat] = r.stat.substring(0, 90);
+    }
+    r.inFlight = true;
+    send(r, dict, len, 1);
+  }
+
+  function send(r, dict, len, tries) {
     Pebble.sendAppMessage(dict, function () {
-      r.sending = false;
-      r.qOffset += len;
-      r.sentBytes += len;
-      r.credit -= len;
-      r.retries = 0;
-      sendNext(r);
-      if (r.onProgress && run === r) r.onProgress();
-    }, function () {
-      r.sending = false;
       if (run !== r) return;
-      r.retries++;
-      if (r.retries > MAX_RETRIES) {
-        fail(r, 'chunk failed at ' + r.sentBytes);
+      r.inFlight = false;
+      r.totalSent = true;
+      r.qOffset += len;
+      r.credit -= len;
+      r.queuedBytes += len;
+      noteAcked(r, r.queuedBytes);
+      pump(r);
+    }, function () {
+      if (run !== r) return;
+      r.nacks++;
+      if (tries < MAX_TRIES) {
+        send(r, dict, len, tries + 1);
         return;
       }
-      setTimeout(function () { sendNext(r); }, RETRY_MS);
+      r.inFlight = false;
+      if (r.onError) r.onError('chunk failed at ' + r.queuedBytes);
+      run = null;
     });
   }
 
@@ -85,31 +95,25 @@ function createSender(keys) {
     var r = {
       queue: [],
       qOffset: 0,
-      sentBytes: 0,
+      queuedBytes: 0,
+      ackedBytes: 0,
+      totalBytes: bytes ? bytes.length : 0,
+      firstLength: bytes ? bytes.length : 0,
+      totalSent: false,
+      nacks: 0,
+      inFlight: false,
       ended: false,
-      started: false,
-      retries: 0,
+      finished: false,
+      t0: now(),
       chunkMax: opts.chunkMax,
       credit: opts.credit,
       stat: opts.stat || '',
-      onProgress: opts.onProgress,  // after each chunk is acknowledged
       onDone: opts.onDone,
       onError: opts.onError
     };
     if (bytes && bytes.length) r.queue.push(bytes);
     run = r;
-    var dict = {};
-    // The watch uses Total only for its statistics; for a stream it is the first piece's length.
-    dict[keys.Total] = bytes ? bytes.length : 0;
-    if (keys.Stat !== undefined && r.stat) dict[keys.Stat] = r.stat.substring(0, 90);
-    Pebble.sendAppMessage(dict, function () {
-      if (run !== r) return;
-      r.t0 = now();
-      r.started = true;
-      sendNext(r);
-    }, function () {
-      fail(r, 'send Total failed');
-    });
+    pump(r);
     return r;
   }
 
@@ -117,6 +121,7 @@ function createSender(keys) {
     start: function (bytes, opts) {
       var r = stream(bytes, opts);
       r.ended = true;
+      pump(r);
     },
     stream: function (bytes, opts) {
       stream(bytes, opts);
@@ -124,24 +129,35 @@ function createSender(keys) {
     append: function (bytes) {
       if (!run || run.ended || !bytes || !bytes.length) return;
       run.queue.push(bytes);
-      sendNext(run);
+      run.totalBytes += bytes.length;
+      pump(run);
     },
     end: function () {
-      if (!run) return;
+      if (!run || run.ended) return;
       run.ended = true;
-      sendNext(run);
+      pump(run);
+    },
+    // The watch's receipt: n is the bytes it has received in this run (diagnostics only).
+    receipt: function (n) {
+      if (run) noteAcked(run, n);
     },
     addCredit: function (n) {
       if (!run) return;
       run.credit += n;
-      if (run.waiting) sendNext(run);
-      if (run && run.onProgress) run.onProgress();
+      pump(run);
     },
     cancel: function () {
       run = null;
     },
     busy: function () {
-      return run !== null;
+      return run !== null && !run.finished;
+    },
+    // Bytes the watch has confirmed, and bytes made so far.
+    acked: function () {
+      return run ? run.ackedBytes : 0;
+    },
+    total: function () {
+      return run ? run.totalBytes : 0;
     }
   };
 }

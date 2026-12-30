@@ -99,8 +99,8 @@ HOME の「会話履歴」項目からも遷移可能。
 - **UP 長押し (500 ms)** — 履歴を 1 件前へ
 - **DOWN 長押し (500 ms)** — 履歴を 1 件後へ（前後どちらでも読み上げは止まる）
 
-新しい回答が届いて ANSWER を開いたときは、読み上げがオンなら PKJS の chibi-tts で読み上げる
-（12 章、ADR-036・ADR-037）。会話履歴から開いたときは自動では読まず、SELECT で読む。画面を離れると止まる。
+新しい回答が届いて ANSWER を開いたときは、読み上げがオンなら PKJS の awa-tts で読み上げる
+（12 章、ADR-036・ADR-044）。会話履歴から開いたときは自動では読まず、SELECT で読む。画面を離れると止まる。
 下部のヒントは読み上げの状態を出す: 止まっているとき「SEL:読む UP/DN長:前後」、
 「準備中…」（モデルの用意待ち）、「合成中 2/5」（何文目を合成中か）、「読み上げ中」、「消音中(本体設定)」、「応答なし」（20 秒音が届かず打ち切った）、
 「スピーカーを開けず」、「読み上げオフ(設定)」、「読めず:<理由>」（`download`・`load`・`synth`・`send`・`text`・`busy`）。
@@ -272,7 +272,9 @@ SLOT（3.4）のストップウォッチ画面で DOWN を押すと開く。ANSW
   "KEY_PCM_CHUNK":       11,
   "KEY_PCM_END":         12,
   "KEY_SPEAK_TEXT":      13,
-  "KEY_SPEAK_STATE":     14
+  "KEY_SPEAK_STATE":     14,
+  "KEY_PCM_RX":          15,
+  "KEY_SPEAK_SPEED":     16
 }
 ```
 
@@ -298,9 +300,9 @@ Phone → Watch: { KEY_STOPWATCH_START: 1, KEY_TIMER_LABEL: "<ラベル|空文�
 Watch → Phone: { KEY_SPEAK: <SpeakerPcmFormat>, KEY_PCM_CHUNK_MAX: <bytes>, KEY_PCM_CREDIT: <bytes>,
                  KEY_SPEAK_TEXT: "<読む文。表示中の回答、≤512 bytes>" }
 Phone → Watch: { KEY_SPEAK_STATE: "prep" | "synth:<i>/<n>" }  （モデルの用意待ち・i 文目を合成中。"off"・"err:<理由>" は End の直前に送る）
-Phone → Watch: { KEY_PCM_TOTAL: <bytes> }           （開始の合図。値は 1 文目の長さで、統計にだけ使う）
-Phone → Watch: { KEY_PCM_CHUNK: <byte array> } × n   （クレジットの範囲で 1 件ずつ）
-Watch → Phone: { KEY_PCM_CREDIT: <bytes> }          （リングバッファが空いた分）
+Phone → Watch: { KEY_PCM_TOTAL: <bytes>, KEY_PCM_CHUNK: <byte array> }  （最初のチャンク。Total は 1 文目の長さで、統計にだけ使う）
+Phone → Watch: { KEY_PCM_CHUNK: <byte array> } × n   （クレジットの範囲で 1 件ずつ。前のチャンクの ack か受領で次へ、ADR-042）
+Watch → Phone: { KEY_PCM_RX: <bytes>, KEY_PCM_CREDIT?: <bytes> }  （チャンクを受け取るたびの受領＝累計バイト数。クレジットは空いた分）
 Phone → Watch: { KEY_PCM_END: 1 }                   （全文を送り終えたとき。音声を作れなかったときはこれだけ）
 Watch → Phone: { KEY_COMMAND: "speak_stop" }        （画面を離れたとき）
 ```
@@ -480,27 +482,41 @@ UUID 変更後は設定 UI からキーを再入力すること（ADR-012 参照
 `RESOURCE_ID_<name>` マクロを自動生成する。`gbitmap_create_with_resource()`
 で読み込み、`window_unload` で `gbitmap_destroy()` する。
 
-## 12. 回答の読み上げ（ADR-036・ADR-037）
+## 12. 回答の読み上げ（ADR-036・ADR-044・ADR-045）
 
-- 音声合成は PKJS の中で chibi-tts（chibi-runtime 0.3.0、WebAssembly、声 yamato）が行う。
-  iPhone の Pebble Core（JIT なし）で、2.8 秒の声を 1.2 秒で合成（2026-12-27 実機）。
+- 音声合成は PKJS の中で awa-tts（https://github.com/sizumita/awa-tts 、コミット 16c41d5、WebAssembly）が行う。
+  iPhone の Pebble Core（JIT なし）で、4.3 秒の声を 0.5 秒で合成（2026-12-29 実機）。Pebble アプリが裏にあっても声が出る。
 - オン・オフは設定 Web UI の「回答を読み上げる」（9 章）。PKJS の localStorage `speak_enabled`
   に `'1'`/`'0'` で保存し、未設定はオン。
-- モデル（約 10 MB、Hugging Face のリビジョン固定 URL）は、初回にダウンロードして localStorage に
-  保存する（キー `chibi_model_*`、base64 で約 13.2 MB）。次からは保存分を読む。
-  通信エラーは 3 回までやり直す。保存できなければ次の起動で再ダウンロード。
-- PKJS の `ready` から 3 秒後にモデルを用意する（オンのときだけ）。用意できる前に読み上げの
-  要求が来たら、用意を待ってから話す。
+- awa-tts はアプリに入れない。最初の準備で、上流リポジトリの固定コミットから wasm 2 つと声・読みのモデル（計約 80 KB）を
+  取り、大きさと SHA-256 を確かめて localStorage に保存する（キー `awa_file_*`、base64）。次からは保存分を読む。
+  通信エラーは 3 回までやり直す。chibi-tts の版が残したモデル（`chibi_model_*`）は消す。
+- PKJS の `ready` から 3 秒後に用意する（オンのときだけ）。用意できる前に読み上げの要求が来たら、「準備中」を出し、用意を待ってから話す。
+- 声の高さはもとの声から 6 半音下げる。話す速さはウォッチの設定メニューで選ぶ（0.8・1・1.25・1.5・1.75 倍、既定 1.25）。
+  設定メニューの音量の画面で SELECT 長押しにより「音量」と「話す速さ」を切り替える。速さは persist 301 に保存し、
+  読み上げの依頼ごとにキー 16 `KEY_SPEAK_SPEED`（100 倍の整数）で送る。
+- 読み: system プロンプトで、回答の最後に「よみ:」の行（ひらがな、句ごとに空白、下がり目の直後に `'`）を書かせる。
+  この行は画面に出さず、回答ごとに 10 件まで覚えて、表示中の回答の読みを読む。読みは、残った数字・単位をかなにし、句の終わりの は・へ・を を わ・え・お に、
+  ー・ん・っ の直後の `'` を 1 拍前にし、よく使う言葉は `accent_dict.js`（Open JTalk の辞書から生成）の印を優先し、
+  印のない句の ます・です などの語尾に印を付けてから合成する（ADR-045）。回答の数字は 0〜9 で書かせ、読みでは小数点を「てん」、マイナスを「まいなす」、km/h を「きろ」と書かせる。
+- 読みのない回答は文のまま、awa-tts の読みモデル（G2P）で読む。その前に数字と助数詞をかなにする。
 - 回答（≤500 文字）から Markdown 記号・URL・行頭の箇条書き記号を除き、文末（。！？!?、改行）で
-  区切る。40 文字を超える文は読点・空白で切る。1 文目ができたら送り始め、残りは 1 文ずつ
-  合成して後ろにつなげる（合成中は JS が止まるため、文の間で送信が進む）。次の文の合成は、タイマーに加えて
-  チャンクの受領とクレジットの受信のたびにも進める（iOS で Pebble アプリが裏にあるとタイマーが止まるため、ADR-039）。
+  区切る。文末の記号は残す（awa-tts は 。で下がり、？で上がる）。40 文字を超える文は読点・空白で切る。
+- PKJS は読み上げの依頼を受けた 1 回の処理で全文を文ごとに合成し（ADR-043）、各文の前に「合成中 i/n」を送る。
+- PCM の送信は、Total を最初のチャンクに入れて始める。チャンクは 1 つずつ送り、前のチャンクの ack で次へ進む。
+  nack は同じチャンクをすぐ送り直す（最大 4 回、ADR-044）。ウォッチは受け取った累計バイト数をキー 15 `KEY_PCM_RX` で返す
+  （クレジットがあれば同じメッセージに入れる、ADR-042）が、PKJS は記録するだけで送り方には使わない。
 - ウォッチは読み上げを頼んでから 20 秒ごとに見張り、PCM が増えず End も来ていなければ打ち切って
   「応答なし」を出し、`speak_stop` を送る（ADR-039）。
-- 実装: `src/pkjs/chibi_tts.js`（モデル・合成）、`src/pkjs/chibi_bundle.js`（chibi-runtime を
-  文字列で同梱、`tools/chibi/gen_bundle.py` で生成、Apache-2.0）、`src/pkjs/pcm_sender.js`
+- 回答は、ウォッチへ送る前に絵文字を除き、「℃」を「度」にする。読み上げでは、さらに
+  「°C」→「度」、「%」→「パーセント」、数字の間の「〜」→「から」、「mm」→「ミリ」、
+  「m/s」→「メートル」、「km/h」→「キロ」に置き換える。system プロンプトでも絵文字と Markdown を
+  使わないよう頼む（ADR-040）。
+- 実装: `src/pkjs/awa_tts.js`（取得・保存・合成・高さと速さ）、`src/pkjs/speech_text.js`（文の区切り・絵文字・PCM への変換）、
+  `src/pkjs/accent_dict.js`（アクセント表、`tools/accent/gen_dict.py` で生成）、`src/pkjs/pcm_sender.js`
   （`stream`/`append`/`end` で文ごとに送る）。
 - ウォッチ（`src/c/pcm_player.c`）は 32 KB のリングバッファに受け、1 秒ためてから
-  `speaker_stream_*` で鳴らす。形式 16 kHz・8 bit・モノラル、音量 50（本体設定との積）。
-- オフ・モデルが用意できない・合成に失敗したときは `KEY_PCM_END` だけを送り、鳴らさず文字だけ。
+  `speaker_stream_*` で鳴らす。形式 16 kHz・16 bit・モノラル、音量 50（本体設定との積）（ADR-044）。
+- 読み上げ中（合成を待つ間も）はバックライトを点けたままにし、終わったら自動に戻す。
+- オフ・用意できない・合成に失敗したときは `KEY_PCM_END` だけを送り、鳴らさず文字だけ。
 - 画面が変わるか、ANSWER で履歴を前後に移ると止まる。

@@ -29,7 +29,9 @@
     "KEY_PCM_CHUNK": 11,
     "KEY_PCM_END": 12,
     "KEY_SPEAK_TEXT": 13,
-    "KEY_SPEAK_STATE": 14
+    "KEY_SPEAK_STATE": 14,
+    "KEY_PCM_RX": 15,
+    "KEY_SPEAK_SPEED": 16
   },
   "resources": {
     "media": [

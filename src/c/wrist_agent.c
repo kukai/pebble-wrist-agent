@@ -18,14 +18,18 @@
 #define KEY_PCM_TOTAL       10  // phone -> watch: これから送る PCM のバイト数
 #define KEY_PCM_CHUNK       11  // phone -> watch: PCM のバイト列
 #define KEY_PCM_END         12  // phone -> watch: 送り終わり（音声が取れなかったときも送る）
+#define KEY_PCM_RX          15  // watch -> phone: ここまで受け取ったバイト数（ADR-042）
 // ADR-038
 #define KEY_SPEAK_TEXT      13  // watch -> phone: 読み上げる文（表示中の回答）
 #define KEY_SPEAK_STATE     14  // phone -> watch: "prep" | "off" | "err:<理由>"
+#define KEY_SPEAK_SPEED     16  // watch -> phone: 話す速さ（百分率。125 = 1.25倍）
 
-#define SPEAK_FORMAT        SpeakerPcmFormat_16kHz_8bit
+#define SPEAK_FORMAT        SpeakerPcmFormat_16kHz_16bit  // 8bit の量子化の雑音を避ける（送る量は倍、ADR-044）
 #define SPEAK_VOLUME        50    // 音量の初期値（設定メニューで変更、ADR-038）
 #define SPEAK_VOLUME_STEP   10
 #define PERSIST_KEY_VOLUME  300
+#define PERSIST_KEY_SPEED   301
+#define SPEAK_SPEED         125   // 話す速さの初期値（百分率）
 #define INBOX_SIZE_MAX      8192  // PCM を載せるため（ADR-036 で ADR-004 の 512 を上書き）
 #define OUTBOX_SIZE_MAX     1024  // 読み上げる文（最大 512 bytes）を送るため（ADR-038）
 #define PCM_DICT_OVERHEAD   64
@@ -240,6 +244,8 @@ static bool      s_pending_weather = false;
 
 // 読み上げ（ADR-038）
 static uint8_t   s_volume = SPEAK_VOLUME;
+static uint8_t   s_speed = SPEAK_SPEED;     // 話す速さ（百分率）
+static bool      s_settings_speed;          // 設定画面で速さを選んでいる
 static char      s_speak_note[32];    // PKJS からの状態（"prep" / "off" / "err:..."）
 static char      s_speak_hint[48];    // ANSWER / WEATHER の下部ヒント
 
@@ -507,12 +513,17 @@ static void set_answer_style_content(const char *title, const char *body, const 
   text_layer_set_text(s_answer_text_layer, s_answer_display);
   text_layer_set_text(s_answer_hint_layer, hint);
 
+  // 本文の高さは、いったん十分高くしてから測る。今の高さのまま測ると、前の短い本文の高さで
+  // 切られてしまい、長い本文の最後までスクロールできなかった。テキストは y=4 から始まるので、
+  // スクロール量にはその分と下の余白も足す。
   GRect scroll_bounds = layer_get_bounds(scroll_layer_get_layer(s_answer_scroll_layer));
+  int16_t text_w = scroll_bounds.size.w - 8;
+  text_layer_set_size(s_answer_text_layer, GSize(text_w, 4000));
   GSize text_size = text_layer_get_content_size(s_answer_text_layer);
-  text_size.h += 8;
-  if (text_size.h < scroll_bounds.size.h) text_size.h = scroll_bounds.size.h;
-  text_layer_set_size(s_answer_text_layer, GSize(scroll_bounds.size.w, text_size.h));
-  scroll_layer_set_content_size(s_answer_scroll_layer, GSize(scroll_bounds.size.w, text_size.h));
+  int16_t text_h = text_size.h + 8;
+  if (text_h < scroll_bounds.size.h - 4) text_h = scroll_bounds.size.h - 4;
+  text_layer_set_size(s_answer_text_layer, GSize(text_w, text_h));
+  scroll_layer_set_content_size(s_answer_scroll_layer, GSize(scroll_bounds.size.w, text_h + 8));
   scroll_layer_set_content_offset(s_answer_scroll_layer, GPointZero, false);
 }
 
@@ -572,8 +583,9 @@ static void menu_draw_row(GContext *ctx, const Layer *cell_layer,
 static const char *no_subtitle(void) { return NULL; }
 
 static const char *settings_row_subtitle(void) {
-  static char buf[24];
-  snprintf(buf, sizeof(buf), "\xe9\x9f\xb3\xe9\x87\x8f %d", (int)s_volume);  // UTF-8: "音量 %d"
+  static char buf[40];
+  snprintf(buf, sizeof(buf), "\xe9\x9f\xb3\xe9\x87\x8f %d \xe9\x80\x9f\xe3\x81\x95 %d.%02d",
+           (int)s_volume, s_speed / 100, s_speed % 100);  // UTF-8: "音量 %d 速さ %d.%02d"
   return buf;
 }
 
@@ -1185,12 +1197,38 @@ static void set_volume(int v) {
   refresh_settings_screen();
 }
 
+// 話す速さ（百分率）。読み上げのたびに PKJS へ送る
+static const uint8_t SPEEDS[] = { 80, 100, 125, 150, 175 };
+#define SPEED_COUNT ((int)(sizeof(SPEEDS) / sizeof(SPEEDS[0])))
+
+static int speed_index(void) {
+  for (int i = 0; i < SPEED_COUNT; i++) if (SPEEDS[i] >= s_speed) return i;
+  return SPEED_COUNT - 1;
+}
+
+static void step_speed(int delta) {
+  int i = speed_index() + delta;
+  if (i < 0) i = 0;
+  if (i >= SPEED_COUNT) i = SPEED_COUNT - 1;
+  s_speed = SPEEDS[i];
+  persist_write_int(PERSIST_KEY_SPEED, s_speed);
+  refresh_settings_screen();
+}
+
 static void settings_up_click(ClickRecognizerRef r, void *ctx) {
-  set_volume((int)s_volume + SPEAK_VOLUME_STEP);
+  if (s_settings_speed) step_speed(1);
+  else set_volume((int)s_volume + SPEAK_VOLUME_STEP);
 }
 
 static void settings_down_click(ClickRecognizerRef r, void *ctx) {
-  set_volume((int)s_volume - SPEAK_VOLUME_STEP);
+  if (s_settings_speed) step_speed(-1);
+  else set_volume((int)s_volume - SPEAK_VOLUME_STEP);
+}
+
+// 長押しで「音量」と「話す速さ」を切り替える
+static void settings_select_long_click(ClickRecognizerRef r, void *ctx) {
+  s_settings_speed = !s_settings_speed;
+  refresh_settings_screen();
 }
 
 // 試しの声。読み上げ中なら止める
@@ -1199,7 +1237,9 @@ static void settings_select_click(ClickRecognizerRef r, void *ctx) {
     speak_stop();
     return;
   }
-  speak_start("\xe3\x81\x93\xe3\x81\xae\xe9\x9f\xb3\xe9\x87\x8f\xe3\x81\xa7\xe8\xaa\xad\xe3\x81\xbf\xe4\xb8\x8a\xe3\x81\x92\xe3\x81\xbe\xe3\x81\x99\xe3\x80\x82");
+  speak_start(s_settings_speed
+    ? "\xe3\x81\x93\xe3\x81\xae\xe9\x80\x9f\xe3\x81\x95\xe3\x81\xa7\xe8\xaa\xad\xe3\x81\xbf\xe4\xb8\x8a\xe3\x81\x92\xe3\x81\xbe\xe3\x81\x99\xe3\x80\x82"  // UTF-8: "この速さで読み上げます。"
+    : "\xe3\x81\x93\xe3\x81\xae\xe9\x9f\xb3\xe9\x87\x8f\xe3\x81\xa7\xe8\xaa\xad\xe3\x81\xbf\xe4\xb8\x8a\xe3\x81\x92\xe3\x81\xbe\xe3\x81\x99\xe3\x80\x82");
   // UTF-8: "この音量で読み上げます。"
 }
 
@@ -1209,17 +1249,24 @@ static void settings_back_click(ClickRecognizerRef r, void *ctx) {
 
 static void settings_click_config(void *ctx) {
   window_single_click_subscribe(BUTTON_ID_SELECT, settings_select_click);
+  window_long_click_subscribe(BUTTON_ID_SELECT, 700, settings_select_long_click, NULL);
   window_single_click_subscribe(BUTTON_ID_BACK, settings_back_click);
   window_single_repeating_click_subscribe(BUTTON_ID_UP, 300, settings_up_click);
   window_single_repeating_click_subscribe(BUTTON_ID_DOWN, 300, settings_down_click);
 }
 
 static void refresh_settings_screen(void) {
-  static char vol[8];
-  snprintf(vol, sizeof(vol), "%d", (int)s_volume);
+  static char val[8];
+  if (s_settings_speed) {
+    snprintf(val, sizeof(val), "%d.%02d", s_speed / 100, s_speed % 100);
+  } else {
+    snprintf(val, sizeof(val), "%d", (int)s_volume);
+  }
   text_layer_set_text(s_slot_title_layer, "\xe8\xa8\xad\xe5\xae\x9a");  // UTF-8: "設定"
-  text_layer_set_text(s_slot_time_layer, vol);
-  text_layer_set_text(s_slot_sub_layer, "\xe8\xaa\xad\xe3\x81\xbf\xe4\xb8\x8a\xe3\x81\x92\xe3\x81\xae\xe9\x9f\xb3\xe9\x87\x8f");  // UTF-8: "読み上げの音量"
+  text_layer_set_text(s_slot_time_layer, val);
+  text_layer_set_text(s_slot_sub_layer, s_settings_speed
+    ? "\xe8\xa9\xb1\xe3\x81\x99\xe9\x80\x9f\xe3\x81\x95\xef\xbc\x88\xe9\x95\xb7\xe6\x8a\xbc\x3a\xe9\x9f\xb3\xe9\x87\x8f\xef\xbc\x89"   // UTF-8: "話す速さ（長押:音量）"
+    : "\xe8\xaa\xad\xe3\x81\xbf\xe4\xb8\x8a\xe3\x81\x92\xe3\x81\xae\xe9\x9f\xb3\xe9\x87\x8f\xef\xbc\x88\xe9\x95\xb7\xe6\x8a\xbc\x3a\xe9\x80\x9f\xe3\x81\x95\xef\xbc\x89");  // UTF-8: "読み上げの音量（長押:速さ）"
   text_layer_set_text(s_slot_hint_layer, "UP/DN:\xe5\xa4\x89\xe6\x9b\xb4 SEL:\xe8\xa9\xa6\xe3\x81\x99");
   // UTF-8: "UP/DN:変更 SEL:試す"
 }
@@ -1505,7 +1552,7 @@ static int handle_stopwatch_start(const char *label, bool set_pending_home) {
 
 // ---------------------------------------------------------------------------
 // 回答の読み上げ（ADR-036・ADR-037・ADR-038）
-// 読む文をウォッチから送り、PKJS の中の chibi-tts が作った PCM を AppMessage で受けて鳴らす。
+// 読む文をウォッチから送り、PKJS の中の awa-tts が作った PCM を AppMessage で受けて鳴らす。
 // ---------------------------------------------------------------------------
 static uint32_t s_inbox_size = 512;
 
@@ -1582,6 +1629,7 @@ static void speak_send(const char *text) {
   s_speak_note[0] = '\0';
   pcm_player_start_remote(SPEAK_FORMAT);
   dict_write_int32(it, KEY_SPEAK, (int32_t)SPEAK_FORMAT);
+  dict_write_int32(it, KEY_SPEAK_SPEED, (int32_t)s_speed);
   dict_write_uint32(it, KEY_PCM_CHUNK_MAX, s_inbox_size - PCM_DICT_OVERHEAD);
   dict_write_uint32(it, KEY_PCM_CREDIT, pcm_player_initial_credit());
   dict_write_cstring(it, KEY_SPEAK_TEXT, text);
@@ -1602,7 +1650,7 @@ static void update_speak_hint(void) {
   char hint[sizeof(s_speak_hint)];
   if (st->state == PcmPlayerBuffering) {
     if (strncmp(s_speak_note, "synth:", 6) == 0) {
-      snprintf(hint, sizeof(hint), "\xe5\x90\x88\xe6\x88\x90\xe4\xb8\xad ""%s SEL:""\xe6\xad\xa2\xe3\x82\x81\xe3\x82\x8b", s_speak_note + 6);
+      snprintf(hint, sizeof(hint), "\xe5\x90\x88\xe6\x88\x90\xe4\xb8\xad ""%.20s SEL:""\xe6\xad\xa2\xe3\x82\x81\xe3\x82\x8b", s_speak_note + 6);
       // UTF-8: "合成中 %s SEL:止める"
     } else if (strcmp(s_speak_note, "prep") == 0) {
       snprintf(hint, sizeof(hint), "\xe6\xba\x96\xe5\x82\x99\xe4\xb8\xad\xe2\x80\xa6 SEL:\xe6\xad\xa2\xe3\x82\x81\xe3\x82\x8b");  // UTF-8: "準備中… SEL:止める"
@@ -1634,7 +1682,19 @@ static void update_speak_hint(void) {
   text_layer_set_text(s_answer_hint_layer, s_speak_hint);
 }
 
+// 読み上げ中（合成を待つ間も含む）はバックライトを点けたままにする。
+// 終わったら自動に戻し、いつもの数秒だけ点けておく。
+static bool s_speak_light;
+static void update_speak_light(void) {
+  bool on = pcm_player_stats()->state != PcmPlayerIdle;
+  if (on == s_speak_light) return;
+  s_speak_light = on;
+  light_enable(on);
+  if (!on) light_enable_interaction();
+}
+
 static void pcm_changed(void *ctx) {
+  update_speak_light();
   update_speak_hint();
 }
 
@@ -1685,11 +1745,13 @@ static void inbox_received_handler(DictionaryIterator *iter, void *ctx) {
     s_response_buf[RESPONSE_BUF_SIZE - 1] = '\0';
     push_history(s_query_buf, s_response_buf);
     if (s_pending_home) {
-      // タイマー/SW セット時は ANSWER でなくホームに戻り、セクション2で確認できるようにする
+      // タイマー/SW セット時も回答（「5分のタイマーをセットしました」など）を見せて読み上げる。
+      // 戻るとホームで、タイマーの行で状態を確かめられる
       s_pending_home = false;
       set_home_status("\xe3\x82\xbb\xe3\x83\x83\xe3\x83\x88\xe5\xae\x8c\xe4\xba\x86");
       // UTF-8: "セット完了"
-      show_screen(SCREEN_HOME);
+      show_screen(SCREEN_ANSWER);
+      speak_start(s_hist[s_hist_view].a);
     } else if (s_pending_weather) {
       s_pending_weather = false;
       show_screen(SCREEN_WEATHER);
@@ -1959,6 +2021,10 @@ static void init(void) {
     int32_t v = persist_read_int(PERSIST_KEY_VOLUME);
     if (v >= SPEAK_VOLUME_STEP && v <= 100) s_volume = (uint8_t)v;
   }
+  if (persist_exists(PERSIST_KEY_SPEED)) {
+    int32_t v = persist_read_int(PERSIST_KEY_SPEED);
+    if (v >= 50 && v <= 200) s_speed = (uint8_t)v;
+  }
 
   app_message_register_inbox_received(inbox_received_handler);
   app_message_register_outbox_failed(outbox_failed_handler);
@@ -1974,6 +2040,7 @@ static void init(void) {
     .key_chunk  = KEY_PCM_CHUNK,
     .key_end    = KEY_PCM_END,
     .key_credit = KEY_PCM_CREDIT,
+    .key_rx     = KEY_PCM_RX,
     .volume     = s_volume,
     .on_change  = pcm_changed,
   });
@@ -2006,6 +2073,7 @@ static void init(void) {
 
 static void deinit(void) {
   pcm_player_deinit();
+  if (s_speak_light) light_enable(false);
   stop_alarm_vibration();
   tick_timer_service_unsubscribe();
 #if defined(PBL_MICROPHONE)
