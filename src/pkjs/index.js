@@ -24,7 +24,7 @@ var KEY_STT             = 17;   // phone -> watch: 音声入力の方式。1 = �
 var KEY_LISTEN          = 18;   // phone -> watch: 'end'（話し終わり） | 'nospeech' | 'err:<理由>'
 var KEY_HEARD           = 19;   // phone -> watch: 聞き取った文
 // 別のアプリを開く（ADR-053）
-var KEY_APP_NAME        = 20;   // phone -> watch: ホームに出すアプリの名前。空なら行を出さない
+var KEY_APPS            = 20;   // phone -> watch: ホームに出すアプリの一覧（open_app.js の forWatch）。空なら行を出さない
 var KEY_APP_STATUS      = 21;   // phone -> watch: 開けなかったときに出す文
 
 // 音声合成は PKJS の中の awa-tts（ADR-044、SPECS.md 12 章）。オン・オフは設定ページ（既定はオン）。
@@ -34,9 +34,9 @@ var SPEAK_SETTING = 'speak_enabled';  // '0' ならオフ。未設定はオン
 var STT_SETTING = 'stt_own';          // '1' なら自前（gpt-transcribe）
 var STT_WORDS_SETTING = 'stt_words';
 
-// ホームから開く別のアプリ。どちらも設定ページで入れる。両方そろったときだけホームに行を出す
-var APP_NAME_SETTING = 'open_app_name';
-var APP_UUID_SETTING = 'open_app_uuid';
+// ホームから開く別のアプリ。設定ページで選んだ [[uuid, 名前], ...] の JSON
+var APPS_SETTING = 'open_apps';
+var APP_LIST_WAIT_MS = 3000;  // 設定ページを開く前に、アプリの一覧を待つ上限
 
 var awaTts = require('./awa_tts');
 var openApp = require('./open_app');
@@ -648,16 +648,16 @@ function sttOwn() {
 function sendSettings() {
   var dict = {};
   dict[KEY_STT] = sttOwn() ? 1 : 0;
-  dict[KEY_APP_NAME] = openAppTarget().name;
+  dict[KEY_APPS] = openApp.forWatch(chosenApps());
   sendWithRetry(dict, 'settings');
 }
 
-function openAppTarget() {
-  return openApp.target(localStorage.getItem(APP_NAME_SETTING), localStorage.getItem(APP_UUID_SETTING));
+function chosenApps() {
+  return openApp.chosen(localStorage.getItem(APPS_SETTING) || '[]');
 }
 
-function handleOpenApp() {
-  openApp.open(Pebble, openAppTarget().uuid, function(text) {
+function handleOpenApp(id) {
+  openApp.open(Pebble, openApp.findUuid(chosenApps(), id), function(text) {
     var dict = {};
     dict[KEY_APP_STATUS] = text;
     sendWithRetry(dict, 'app status');
@@ -750,7 +750,7 @@ Pebble.addEventListener('appmessage', function(e) {
   if (command === 'listen_end') listener.end();
   if (command === 'listen_retry') listener.retry();
 
-  if (command === 'open_app') handleOpenApp();
+  if (/^open_app:/.test(command)) handleOpenApp(command.substring(9));
 
   if (query !== undefined) {
     handleQuery(String(query));
@@ -763,23 +763,34 @@ Pebble.addEventListener('appmessage', function(e) {
 
 });
 
+var configOpening = false;  // アプリの一覧を待っている間に、もう一度押された分は無視する
+
+// 一覧が読めなくても、必ず 1 回 openURL する（Pebble アプリは 10 秒しか待たない）
 Pebble.addEventListener('showConfiguration', function() {
   console.log('[WA] showConfiguration fired');
+  if (configOpening) return;
+  configOpening = true;
+  openApp.list(Pebble, APP_LIST_WAIT_MS, function(state, apps) {
+    configOpening = false;
+    openConfig(state, apps);
+  });
+});
+
+function openConfig(state, apps) {
   // キーそのものは URL に載せない（設定ページのサーバーに届くため）。設定済みかどうかだけ渡す
   var hasKey = !!localStorage.getItem('openai_api_key');
   var url = 'https://kukai.github.io/pebble-wrist-agent/config/' +
-            '?v=11' +
+            '?v=12' +
             '&return_to=' + encodeURIComponent('pebblejs://close') +
             '&has_key=' + (hasKey ? '1' : '0') +
             '&speak=' + (speakEnabled() ? '1' : '0') +
             '&stt=' + (sttOwn() ? '1' : '0') +
-            // 名前の一覧と開くアプリは # の後ろに置く（# より後ろは設定ページのサーバーに送られない）
+            // 名前の一覧とアプリの一覧は # の後ろに置く（# より後ろは設定ページのサーバーに送られない）
             '#words=' + encodeURIComponent(localStorage.getItem(STT_WORDS_SETTING) || '') +
-            '&app_name=' + encodeURIComponent(openAppTarget().name) +
-            '&app_uuid=' + encodeURIComponent(openAppTarget().uuid);
+            '&apps=' + encodeURIComponent(JSON.stringify({ state: state, on: chosenApps(), all: apps }));
   console.log('[WA] openURL called');
   Pebble.openURL(url);
-});
+}
 
 Pebble.addEventListener('webviewclosed', function(e) {
   console.log('[WA] webviewclosed len=' + (e.response ? e.response.length : 0));
@@ -801,10 +812,8 @@ Pebble.addEventListener('webviewclosed', function(e) {
     if (config.stt !== undefined) {
       localStorage.setItem(STT_SETTING, config.stt ? '1' : '0');
     }
-    if (config.appName !== undefined && config.appUuid !== undefined) {
-      var target = openApp.target(config.appName, config.appUuid);
-      localStorage.setItem(APP_NAME_SETTING, target.name);
-      localStorage.setItem(APP_UUID_SETTING, target.uuid);
+    if (config.apps !== undefined) {
+      localStorage.setItem(APPS_SETTING, JSON.stringify(openApp.chosen(config.apps)));
     }
     sendSettings();
     if (config.apiKey) {

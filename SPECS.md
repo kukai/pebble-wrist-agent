@@ -60,7 +60,7 @@
 
 タイトルバー（"WristAgent"）と下部ステータス行（エラー・通知表示用）の間に
 MenuLayer を配置した**単一セクション・固定 6 行**構成（`s_home_rows[]`）。
-設定（9 章）で別のアプリを登録したときだけ、「ストップウォッチ」の下に 1 行増えて 7 行になる（3.1d）。
+設定（9 章）で別のアプリを選んだときだけ、「ストップウォッチ」の下にその数（最大 5）の行が増える（3.1d）。
 「話す」「天気」「タイマー」「ストップウォッチ」「会話履歴」「設定」はすべて同列の
 固定行として並び、タイマー/SW もインスタンスの有無にかかわらず**常に1行の
 まま存在する**（ADR-021。旧 S1/S2/S3 の 3 セクション構成、および S2 の
@@ -146,10 +146,14 @@ HEARD（3.1b）へ進み、そこから先は標準と同じ。3 画面とも AN
 
 ### 3.1d 別のアプリを開く行（ADR-053）
 
-HOME の「ストップウォッチ」の下に出る。タイトルは設定で付けた名前（例「ポモドーロ」）、サブタイトルは「アプリを開く」。
-名前と UUID の両方を設定するまでは、行を出さない。名前は persist 303 に覚え、起動直後から出す。
+HOME の「ストップウォッチ」の下に、設定ページで選んだアプリが 1 行ずつ、最大 5 行出る。タイトルはそのアプリの名前
+（30 バイトまで。幅に収まらない分は省略）、サブタイトルは「アプリを開く」。選んでいなければ行はない。一覧は persist 303 に
+覚え、起動直後から出す。
 
-SELECT を押すと PKJS に頼み（`open_app`）、Pebble アプリの Watch State プラグインの `launch_app` で開く。
+どのアプリを出すかは設定ページのチェックで選ぶ（9 章）。候補は、設定を開くたびに PKJS が Watch State プラグインの
+`watch/app` ソースから読む。文字盤とこのアプリ自身は除く。
+
+SELECT を押すと PKJS に頼み（`open_app:<UUID の先頭 8 桁>`）、Pebble アプリの Watch State プラグインの `launch_app` で開く。
 開くとこのアプリは閉じる。開くまでは HOME のまま、ステータス行に次を出す。
 
 | 出る文 | いつ |
@@ -360,7 +364,7 @@ SLOT（3.4）のストップウォッチ画面で DOWN を押すと開く。ANSW
   "KEY_STT":             17,
   "KEY_LISTEN":          18,
   "KEY_HEARD":           19,
-  "KEY_APP_NAME":        20,
+  "KEY_APPS":            20,
   "KEY_APP_STATUS":      21
 }
 ```
@@ -371,13 +375,14 @@ SLOT（3.4）のストップウォッチ画面で DOWN を押すと開く。ANSW
 Watch → Phone: { KEY_QUERY: "<音声認識テキスト>" }
 Phone → Watch: { KEY_RESPONSE: "<AI応答テキスト (≤500文字)>" }
 
-Phone → Watch: { KEY_STT: 1|0, KEY_APP_NAME: "<開くアプリの名前|空文字>" }
-                                             起動時と設定の保存時。1 = 自前の音声認識（persist 302・303 に保存）
+Phone → Watch: { KEY_STT: 1|0, KEY_APPS: "<UUID の先頭 8 桁><名前>\n..." }
+                                             起動時と設定の保存時。1 = 自前の音声認識（persist 302・303 に保存）。
+                                             KEY_APPS はホームに出すアプリ（最大 5 行、199 バイトまで。なければ空文字）
 Phone → Watch: { KEY_LISTEN: "end" | "nospeech" | "err:<理由>" }
 Phone → Watch: { KEY_HEARD: "<聞き取った文 (≤480バイト)>" }
 Watch → Phone: { KEY_COMMAND: "listen_end" | "listen_cancel" | "listen_retry" }
 
-Watch → Phone: { KEY_COMMAND: "open_app" }
+Watch → Phone: { KEY_COMMAND: "open_app:<UUID の先頭 8 桁>" }
 Phone → Watch: { KEY_APP_STATUS: "<画面に出す文>" }  開けなかったときだけ（3.1d）
 
 Watch → Phone: { KEY_COMMAND: "reset" }
@@ -552,15 +557,19 @@ UUID 変更後は設定 UI からキーを再入力すること（ADR-012 参照
 
 - ホスト: `https://kukai.github.io/pebble-wrist-agent/config/`
 - URL パラメータ:
-  - `?v=N` — キャッシュバスト用バージョン番号（現在 v=11）
+  - `?v=N` — キャッシュバスト用バージョン番号（現在 v=12）
   - `&return_to=pebblejs://close` — 保存後のリダイレクト先
   - `&has_key=1|0` — キーが設定済みか。キー（一部も含む）は URL に載せない（ADR-046）。
     古いアプリが付ける `&current=<masked>` は、設定済みの印としてだけ扱い表示しない
   - `&speak=1|0` — 「回答を読み上げる」の現在値（12 章）
   - `&stt=1|0` — 「音声認識にOpenAIを使う」の現在値（13 章）。付いていない古いアプリには、この項目を出さない
-  - `#words=...&app_name=...&app_uuid=...` — よく使う名前の一覧と、ホームから開くアプリの名前・UUID（3.1d）。
-    `#` の後ろなので、設定ページのサーバーには送られない。`app_name=` のない古いアプリには、開くアプリの項目を出さない
-- 戻り値（`#` 以降の JSON）: `{ "apiKey"?: "...", "speak": true|false, "stt"?: true|false, "words"?: "1行1語", "appName"?: "...", "appUuid"?: "..." }`。キーが設定済みなら
+  - `#words=...&apps=...` — よく使う名前の一覧と、ホームに出すアプリ（3.1d）。`#` の後ろなので、設定ページのサーバーには
+    送られない。`apps=` のない古いアプリには、アプリの項目を出さない。`apps` は次の JSON:
+    `{ "state": "ok"|"wait"|"denied"|"old"|"error", "on": [[uuid, 名前], ...], "all": [[uuid, 名前], ...] }`
+    （`on` = 選んでいるもの、`all` = 入っているもの。`all` が読めなくても、`on` は外せるように出す）
+- 設定を開くとき、PKJS はアプリの一覧を 3 秒まで待ってから `openURL` する。初回は `ReadApps` の許可を聞かれて間に合わないので、
+  ページに「許可して、設定を開き直してください」と出す（`wait`）
+- 戻り値（`#` 以降の JSON）: `{ "apiKey"?: "...", "speak": true|false, "stt"?: true|false, "words"?: "1行1語", "apps"?: [[uuid, 名前], ...] }`。キーが設定済みなら
   空欄のまま保存でき、そのときは `apiKey` を返さない。`{ "cancelled": true }` は変更なし。
 
 ## 10. ビルドターゲット
@@ -583,6 +592,7 @@ UUID 変更後は設定 UI からキーを再入力すること（ADR-012 参照
 | Internet | ○ | `api.openai.com`（回答・音声認識）、`geocoding-api.open-meteo.com`・`api.open-meteo.com`（天気）、`raw.githubusercontent.com`（読み上げのモデル）、`kukai.github.io`（設定ページ） |
 | Location | − | 地名なしで天気を聞いたときの現在地 |
 | WatchMicrophone | − | 自前の音声認識（13 章）。標準の Dictation には要らない |
+| ReadApps | − | 設定ページに出すアプリの一覧（9 章）。最初に設定を開くときに聞かれる |
 | LaunchApps | − | ホームから別のアプリを開く（3.1d）。最初に開くときに聞かれる |
 
 ## 11. リソース

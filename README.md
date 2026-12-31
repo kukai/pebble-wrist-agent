@@ -24,7 +24,8 @@ pebble install --phone <phone IP>   # or: pebble install --emulator emery
 
 On install, the Pebble app asks you to allow the app's permissions: internet access to the hosts listed
 below, your location (optional), the watch microphone (optional; needed only for speech
-recognition with OpenAI, see below), and opening other apps (optional; asked the first time you use it).
+recognition with OpenAI, see below), and reading the list of installed apps and opening other apps (both optional;
+asked the first time you use them).
 
 Then open the app's settings in the Pebble phone app, enter your API key, and choose whether answers are
 read aloud. The key is stored only in the app's storage on your phone; the settings page does not send it
@@ -37,8 +38,10 @@ recognize, one per line. This needs SDK 4.44 and watch firmware 4.44.3 or later.
 If you assign the app to a hold of the DOWN button in the watch's Quick Launch settings, it starts listening as
 soon as it opens. Opened any other way, it starts on the home menu.
 
-To open another watch app from the home menu, enter a name and that app's UUID in the settings. This needs
-Pebble app 2.0.0 or later and a connected phone.
+To open other watch apps from the home menu, tick them in the settings (up to five). The list shows the apps
+installed in the Pebble app; it is passed to the settings page inside your phone and not sent anywhere. This needs
+Pebble app 2.0.0 or later and a connected phone. The first time, allow it in the notification and open the
+settings again.
 
 ## Where your data goes
 

@@ -41,6 +41,11 @@
       "required": false
     },
     {
+      "name": "ReadApps",
+      "reason": "設定ページに、入っているアプリの一覧を出すため",
+      "required": false
+    },
+    {
       "name": "LaunchApps",
       "reason": "ホームから、設定で選んだ別のアプリを開くため",
       "required": false
@@ -67,7 +72,7 @@
     "KEY_STT": 17,
     "KEY_LISTEN": 18,
     "KEY_HEARD": 19,
-    "KEY_APP_NAME": 20,
+    "KEY_APPS": 20,
     "KEY_APP_STATUS": 21
   },
   "resources": {
