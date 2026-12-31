@@ -52,8 +52,9 @@ settings again.
 - **GitHub** (`raw.githubusercontent.com`): on first use of reading aloud, the awa-tts files (about 80 KB)
   are downloaded once from a fixed commit and checked by SHA-256.
 - **GitHub Pages** (`kukai.github.io`): the settings page. Only whether a key is set and the on/off
-  settings are passed in its URL, never the key. Your list of names and the app to open are passed after `#`,
-  which browsers do not send to the server.
+  settings are passed in its URL, never the key. Your list of names, the names and
+  UUIDs of the watch apps installed in the Pebble app, and which of them you chose are passed after `#`, which
+  browsers do not send to the server.
 
 ## Known limitations
 

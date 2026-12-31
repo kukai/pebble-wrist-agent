@@ -1201,17 +1201,33 @@ static void handle_apps(const char *list) {
   if (persist_exists(PERSIST_KEY_APPS)) persist_read_string(PERSIST_KEY_APPS, saved, sizeof(saved));
   if (strcmp(list, saved) == 0) return;
   persist_write_string(PERSIST_KEY_APPS, list);
+  if (!s_home_menu_layer) {  // 閉じる途中
+    apps_parse(list);
+    return;
+  }
+
+  // 行の数が変わっても、選んでいる項目を変えない。その項目がなくなったら先頭に戻す
+  uint16_t selected = menu_layer_get_selected_index(s_home_menu_layer).row;
+  const MenuRow *row = home_row(selected);
+  char id[APP_ID_LEN + 1] = "";
+  if (home_app(selected)) strcpy(id, home_app(selected)->id);
   apps_parse(list);
+  uint16_t moved = 0;
+  for (uint16_t i = 0; i < home_row_count(); i++) {
+    const HomeApp *app = home_app(i);
+    if (app ? strcmp(app->id, id) == 0 : home_row(i) == row) {
+      moved = i;
+      break;
+    }
+  }
   refresh_home_menu();
-  // 行が減って、選択がなくなった行に残ることがある
-  if (s_home_menu_layer &&
-      menu_layer_get_selected_index(s_home_menu_layer).row >= home_row_count()) {
-    menu_layer_set_selected_index(s_home_menu_layer, MenuIndex(0, 0), MenuRowAlignCenter, false);
+  if (moved != selected) {
+    menu_layer_set_selected_index(s_home_menu_layer, MenuIndex(0, moved), MenuRowAlignCenter, false);
   }
 }
 
 static void handle_app_status(const char *status) {
-  if (!s_app_timer) return;  // あきらめたあとに届いた
+  if (!s_app_timer) return;  // あきらめたか、別の操作を始めたあとに届いた
   strncpy(s_app_status, status, sizeof(s_app_status) - 1);
   s_app_status[sizeof(s_app_status) - 1] = '\0';
   app_wait_end(s_app_status);
@@ -1291,6 +1307,8 @@ static void menu_select_callback(MenuLayer *menu, MenuIndex *index, void *ctx) {
     menu_item_app(app);
     return;
   }
+  // 別の操作を始めたら、開くのを待つのをやめる。あとから届く文で、その操作の表示を消さない
+  if (s_app_timer) app_wait_end("");
   const MenuRow *row = home_row(index->row);
   if (row) row->callback();
 }
