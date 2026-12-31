@@ -51,7 +51,7 @@
 #define LISTEN_TIMEOUT_MS     25000  // 許可待ち・聞き取り（PKJS の上限は 15 秒）
 #define TRANSCRIBE_TIMEOUT_MS 30000  // 文字にする（PKJS は 12 秒 x 2 回）
 // 起動の直後は、スマホ側がこのアプリの PKJS を立ち上げるまで、マイクを頼んでもすぐ断られる（ADR-052）
-#define PHONE_READY_WAIT_MS   8000   // PKJS の準備ができた合図（KEY_STT）を待つ上限。起動から数える
+#define PHONE_READY_WAIT_MS   8000   // PKJS の準備ができた合図（KEY_STT）を待つ上限。最初に待ち始めたときから数える
 #define LISTEN_RETRY_MS       1000   // スマホ側に断られたとき、1 回だけやり直すまでの間
 #define LISTEN_EARLY_STOP_MS  1500   // 始まってすぐスマホ側に止められたとみなす長さ
 
@@ -1808,6 +1808,7 @@ static void start_listening(void) {
     speak_stop();
     s_listen_retried = false;
     if (!s_phone_ready && connection_service_peek_pebble_app_connection()) {
+      if (!s_phone_timer) s_phone_timer = app_timer_register(PHONE_READY_WAIT_MS, phone_ready_timeout, NULL);
       listen_wait(0);
       return;
     }
@@ -2714,7 +2715,6 @@ static void init(void) {
   wakeup_service_subscribe(wakeup_handler);
 
   // 聞き取りの開始と結果はイベントで動くので、イベントループに入ってから始める
-  s_phone_timer = app_timer_register(PHONE_READY_WAIT_MS, phone_ready_timeout, NULL);
   if (launched_by_down_hold()) app_timer_register(1, launch_listen, NULL);
 }
 
