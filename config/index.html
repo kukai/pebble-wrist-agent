@@ -50,6 +50,16 @@
     <div class="note">人名、地名、製品名など。聞き取りのヒントとしてOpenAIに送ります。スマホの中だけに保存します。</div>
   </div>
 
+  <!-- 別のアプリを開ける版のアプリ（#...&app_name= を付けてくる）だけに出す -->
+  <div id="appBox" style="display:none">
+    <label for="appName">ホームから開く別のアプリの名前（10文字まで）</label>
+    <input type="text" id="appName" maxlength="10" autocomplete="off" placeholder="ポモドーロ">
+    <label for="appUuid">そのアプリのUUID</label>
+    <input type="text" id="appUuid" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false"
+           placeholder="00000000-0000-0000-0000-000000000000" style="margin-bottom:8px">
+    <div class="note">ウォッチのホームに行が増え、選ぶとそのアプリを開きます。両方とも空にすると行は消えます。UUIDは、そのアプリのappinfo.jsonかpackage.jsonにあります。スマホの中だけに保存します。</div>
+  </div>
+
   <button id="saveBtn" onclick="doSave()">保存</button>
   <button id="cancelBtn" onclick="doCancel()">キャンセル</button>
 
@@ -67,6 +77,12 @@
       document.getElementById('hint').textContent = 'APIキーは設定済みです（変えないときは空欄のまま保存）';
     }
 
+    // # より後ろの値。付いていなければ null
+    function getHash(name) {
+      var m = location.hash.match(new RegExp('[#&]' + name + '=([^&]*)'));
+      return m ? decodeURIComponent(m[1]) : null;
+    }
+
     var returnTo = getParam('return_to') || 'pebblejs://close';
     var speakParam = getParam('speak');
     document.getElementById('speak').checked = speakParam !== '0';
@@ -75,8 +91,14 @@
     if (sttParam !== '') {
       document.getElementById('sttBox').style.display = '';
       document.getElementById('stt').checked = sttParam === '1';
-      var words = location.hash.match(/^#words=(.*)$/);
-      document.getElementById('words').value = words ? decodeURIComponent(words[1]) : '';
+      document.getElementById('words').value = getHash('words') || '';
+    }
+
+    var hasApp = getHash('app_name') !== null;
+    if (hasApp) {
+      document.getElementById('appBox').style.display = '';
+      document.getElementById('appName').value = getHash('app_name');
+      document.getElementById('appUuid').value = getHash('app_uuid') || '';
     }
 
     function doSave() {
@@ -85,6 +107,16 @@
       if (sttParam !== '') {
         result.stt = document.getElementById('stt').checked;
         result.words = document.getElementById('words').value;
+      }
+      if (hasApp) {
+        var appName = document.getElementById('appName').value.trim();
+        var appUuid = document.getElementById('appUuid').value.trim();
+        if (!appName !== !appUuid) { alert('アプリの名前とUUIDは、両方入れるか両方空にしてください'); return; }
+        if (appUuid && !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(appUuid)) {
+          alert('アプリのUUIDの形が正しくありません'); return;
+        }
+        result.appName = appName;
+        result.appUuid = appUuid;
       }
       if (key) result.apiKey = key;
       else if (!current) { alert('APIキーを入力してください'); return; }

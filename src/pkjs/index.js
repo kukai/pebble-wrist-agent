@@ -23,6 +23,9 @@ var KEY_SPEAK_SPEED     = 16;   // watch -> phone: 話す速さ（百分率。12
 var KEY_STT             = 17;   // phone -> watch: 音声入力の方式。1 = 自前、0 = 標準の Dictation
 var KEY_LISTEN          = 18;   // phone -> watch: 'end'（話し終わり） | 'nospeech' | 'err:<理由>'
 var KEY_HEARD           = 19;   // phone -> watch: 聞き取った文
+// 別のアプリを開く（ADR-053）
+var KEY_APP_NAME        = 20;   // phone -> watch: ホームに出すアプリの名前。空なら行を出さない
+var KEY_APP_STATUS      = 21;   // phone -> watch: 開けなかったときに出す文
 
 // 音声合成は PKJS の中の awa-tts（ADR-044、SPECS.md 12 章）。オン・オフは設定ページ（既定はオン）。
 var SPEAK_SETTING = 'speak_enabled';  // '0' ならオフ。未設定はオン
@@ -31,7 +34,12 @@ var SPEAK_SETTING = 'speak_enabled';  // '0' ならオフ。未設定はオン
 var STT_SETTING = 'stt_own';          // '1' なら自前（gpt-transcribe）
 var STT_WORDS_SETTING = 'stt_words';
 
+// ホームから開く別のアプリ。どちらも設定ページで入れる。両方そろったときだけホームに行を出す
+var APP_NAME_SETTING = 'open_app_name';
+var APP_UUID_SETTING = 'open_app_uuid';
+
 var awaTts = require('./awa_tts');
+var openApp = require('./open_app');
 var stt = require('./stt');
 var speechText = require('./speech_text');
 var createSender = require('./pcm_sender').createSender;
@@ -636,10 +644,24 @@ function sttOwn() {
   return localStorage.getItem(STT_SETTING) === '1';
 }
 
-function sendSttMode() {
+// ウォッチが覚えておく設定。起動時と、設定を保存したときに送る
+function sendSettings() {
   var dict = {};
   dict[KEY_STT] = sttOwn() ? 1 : 0;
-  sendWithRetry(dict, 'stt mode');
+  dict[KEY_APP_NAME] = openAppTarget().name;
+  sendWithRetry(dict, 'settings');
+}
+
+function openAppTarget() {
+  return openApp.target(localStorage.getItem(APP_NAME_SETTING), localStorage.getItem(APP_UUID_SETTING));
+}
+
+function handleOpenApp() {
+  openApp.open(Pebble, openAppTarget().uuid, function(text) {
+    var dict = {};
+    dict[KEY_APP_STATUS] = text;
+    sendWithRetry(dict, 'app status');
+  });
 }
 
 function sendListen(msg) {
@@ -693,7 +715,7 @@ function handleQuery(text) {
 Pebble.addEventListener('ready', function() {
   var stored = localStorage.getItem('openai_api_key');
   console.log('[WA] ready. ls_key=' + (stored ? stored.substring(0, 7) + '...(len=' + stored.length + ')' : 'null'));
-  sendSttMode();
+  sendSettings();
   // 読み上げがオンなら、最初の回答より前にモデルを用意しておく（起動直後の通信と重ならないよう少し待つ）
   if (speakEnabled()) {
     setTimeout(function() { awaTts.prepare(); }, 3000);
@@ -728,6 +750,8 @@ Pebble.addEventListener('appmessage', function(e) {
   if (command === 'listen_end') listener.end();
   if (command === 'listen_retry') listener.retry();
 
+  if (command === 'open_app') handleOpenApp();
+
   if (query !== undefined) {
     handleQuery(String(query));
   }
@@ -744,13 +768,15 @@ Pebble.addEventListener('showConfiguration', function() {
   // キーそのものは URL に載せない（設定ページのサーバーに届くため）。設定済みかどうかだけ渡す
   var hasKey = !!localStorage.getItem('openai_api_key');
   var url = 'https://kukai.github.io/pebble-wrist-agent/config/' +
-            '?v=10' +
+            '?v=11' +
             '&return_to=' + encodeURIComponent('pebblejs://close') +
             '&has_key=' + (hasKey ? '1' : '0') +
             '&speak=' + (speakEnabled() ? '1' : '0') +
             '&stt=' + (sttOwn() ? '1' : '0') +
-            // 名前の一覧は # の後ろに置く（# より後ろは設定ページのサーバーに送られない）
-            '#words=' + encodeURIComponent(localStorage.getItem(STT_WORDS_SETTING) || '');
+            // 名前の一覧と開くアプリは # の後ろに置く（# より後ろは設定ページのサーバーに送られない）
+            '#words=' + encodeURIComponent(localStorage.getItem(STT_WORDS_SETTING) || '') +
+            '&app_name=' + encodeURIComponent(openAppTarget().name) +
+            '&app_uuid=' + encodeURIComponent(openAppTarget().uuid);
   console.log('[WA] openURL called');
   Pebble.openURL(url);
 });
@@ -774,8 +800,13 @@ Pebble.addEventListener('webviewclosed', function(e) {
     }
     if (config.stt !== undefined) {
       localStorage.setItem(STT_SETTING, config.stt ? '1' : '0');
-      sendSttMode();
     }
+    if (config.appName !== undefined && config.appUuid !== undefined) {
+      var target = openApp.target(config.appName, config.appUuid);
+      localStorage.setItem(APP_NAME_SETTING, target.name);
+      localStorage.setItem(APP_UUID_SETTING, target.uuid);
+    }
+    sendSettings();
     if (config.apiKey) {
       console.log('[WA] writing key prefix=' + config.apiKey.substring(0, 7));
       localStorage.setItem('openai_api_key', config.apiKey);
