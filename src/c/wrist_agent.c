@@ -2363,6 +2363,19 @@ static void window_unload(Window *window) {
 // ---------------------------------------------------------------------------
 // App init / deinit
 // ---------------------------------------------------------------------------
+// クイック起動の DOWN 長押しで開かれたか。同じアプリをほかのボタンに割り当てても、
+// そちらはこれまでどおりホームから始まる（ADR-052）
+static bool launched_by_down_hold(void) {
+  return launch_reason() == APP_LAUNCH_QUICK_LAUNCH &&
+         launch_button() == BUTTON_ID_DOWN &&
+         launch_get_quick_launch_action() == APP_QUICK_LAUNCH_ACTION_HOLD;
+}
+
+static void launch_listen(void *ctx) {
+  // 起動の直後にタイマーが満了して ALARM が出ていたら、そちらを優先する
+  if (s_current_screen == SCREEN_HOME) start_listening();
+}
+
 static void init(void) {
   slots_load();
   history_load();
@@ -2423,6 +2436,9 @@ static void init(void) {
   sanitize_slots();
   refresh_home_menu();
   wakeup_service_subscribe(wakeup_handler);
+
+  // 聞き取りの開始と結果はイベントで動くので、イベントループに入ってから始める
+  if (launched_by_down_hold()) app_timer_register(1, launch_listen, NULL);
 }
 
 static void deinit(void) {
