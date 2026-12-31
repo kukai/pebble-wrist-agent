@@ -1124,6 +1124,7 @@ static void menu_row_talk(void) {
 // 別のアプリを開く（ADR-053）。ウォッチだけでは開けないので、PKJS に頼む
 // ---------------------------------------------------------------------------
 static AppTimer *s_app_timer;       // NULL = 開くのを待っていない
+static int       s_app_dropped;     // 待つのをやめたが、失敗の知らせがまだ来ていない依頼の数
 static char      s_app_status[64];  // PKJS から届いた、開けなかった理由
 
 static void app_wait_end(const char *status) {
@@ -1226,8 +1227,16 @@ static void handle_apps(const char *list) {
   }
 }
 
+// 失敗の知らせが来た。待つのをやめた依頼のものなら false。知らせは頼んだ順に来るとみなす
+static bool app_failed(void) {
+  if (s_app_dropped == 0) return true;
+  s_app_dropped--;
+  return false;
+}
+
 static void handle_app_status(const char *status) {
-  if (!s_app_timer) return;  // あきらめたか、別の操作を始めたあとに届いた
+  if (!app_failed()) return;
+  if (!s_app_timer) return;  // あきらめたあとに届いた
   strncpy(s_app_status, status, sizeof(s_app_status) - 1);
   s_app_status[sizeof(s_app_status) - 1] = '\0';
   app_wait_end(s_app_status);
@@ -1308,7 +1317,10 @@ static void menu_select_callback(MenuLayer *menu, MenuIndex *index, void *ctx) {
     return;
   }
   // 別の操作を始めたら、開くのを待つのをやめる。あとから届く文で、その操作の表示を消さない
-  if (s_app_timer) app_wait_end("");
+  if (s_app_timer) {
+    s_app_dropped++;
+    app_wait_end("");
+  }
   const MenuRow *row = home_row(index->row);
   if (row) row->callback();
 }
@@ -2404,7 +2416,7 @@ static void outbox_failed_handler(DictionaryIterator *iter, AppMessageResult rea
   if (cmd && strcmp(cmd->value->cstring, "speak_stop") == 0) return;
   if (cmd && strcmp(cmd->value->cstring, "listen_cancel") == 0) return;
   if (cmd && strncmp(cmd->value->cstring, "open_app:", 9) == 0) {
-    app_no_phone();
+    if (app_failed()) app_no_phone();
     return;
   }
 
