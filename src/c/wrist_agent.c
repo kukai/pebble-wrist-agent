@@ -51,7 +51,7 @@
 #define LISTEN_TIMEOUT_MS     25000  // 許可待ち・聞き取り（PKJS の上限は 15 秒）
 #define TRANSCRIBE_TIMEOUT_MS 30000  // 文字にする（PKJS は 12 秒 x 2 回）
 // 起動の直後は、スマホ側がこのアプリの PKJS を立ち上げるまで、マイクを頼んでもすぐ断られる（ADR-052）
-#define PHONE_READY_WAIT_MS   8000   // PKJS の準備ができた合図（KEY_STT）を待つ上限
+#define PHONE_READY_WAIT_MS   8000   // PKJS の準備ができた合図（KEY_STT）を待つ上限。起動から数える
 #define LISTEN_RETRY_MS       1000   // スマホ側に断られたとき、1 回だけやり直すまでの間
 #define LISTEN_EARLY_STOP_MS  1500   // 始まってすぐスマホ側に止められたとみなす長さ
 
@@ -295,7 +295,8 @@ typedef enum {
 } ListenState;
 static ListenState s_listen;
 static AppTimer   *s_listen_timer;
-static bool        s_phone_ready;    // この起動で KEY_STT を受け取った（PKJS が動いている）
+static bool        s_phone_ready;    // この起動で KEY_STT を受け取ったか、待つ上限が来た
+static AppTimer   *s_phone_timer;
 static bool        s_listen_retried;  // この聞き取りで、もうやり直した
 static int64_t     s_listen_on_ms;    // 音声が流れ始めた時刻
 static bool        s_stt_own;     // 自前の音声認識を使う（PKJS の設定から届く）
@@ -1689,8 +1690,7 @@ static void mic_started(void *ctx) {
   light_enable_interaction();
 }
 
-// マイクを頼む。頼めなければ false（古いファームウェア、スマホと未接続など）
-static bool listen_open_mic(void) {
+static MicStreamStartResult listen_open_mic(void) {
   s_listen = ListenStarting;
   MicStreamStartResult result = mic_stream_to_phone_start((MicStreamHandlers){
     .started = mic_started,
@@ -1699,27 +1699,60 @@ static bool listen_open_mic(void) {
   if (result != MicStreamStartOk) {
     APP_LOG(APP_LOG_LEVEL_WARNING, "mic start: %d", (int)result);
     s_listen = ListenOff;
-    return false;
+    return result;
   }
   listen_timer_set(LISTEN_TIMEOUT_MS, listen_timeout);
   show_screen(SCREEN_LISTEN);
-  return true;
+  return result;
 }
 
-// 待ち終わり。スマホ側の準備ができたか、待つ上限かやり直しの時間が来た
-static void listen_wait_end(void *ctx) {
-  if (s_listen != ListenWaiting) return;
-  s_listen_timer = NULL;
-  s_listen = ListenOff;
-  if (s_stt_own && listen_open_mic()) return;
-  show_screen(SCREEN_HOME);
+static void listen_begin(void) {
+  if (s_stt_own) {
+    MicStreamStartResult result = listen_open_mic();
+    if (result == MicStreamStartOk) return;
+    if (result == MicStreamStartErrNotForeground) {  // 待っている間に、通知などが前に出た
+      listen_to_home("\xe9\x80\x9a\xe7\x9f\xa5\xe3\x81\xaa\xe3\x81\xa9\xe3\x81\xa7\xe4\xb8\xad\xe6\x96\xad");
+      // UTF-8: "通知などで中断"
+      return;
+    }
+    // ほかの理由（古いファームウェア、スマホと未接続など）なら、標準の音声入力に任せる
+  }
+  if (s_current_screen == SCREEN_LISTEN) show_screen(SCREEN_HOME);
   start_dictation();
 }
 
+static void listen_wait_end(void) {
+  if (s_listen != ListenWaiting) return;
+  listen_reset();
+  listen_begin();
+}
+
+static void listen_retry(void *ctx) {
+  s_listen_timer = NULL;
+  listen_wait_end();
+}
+
+// ms = 0 なら、phone_ready() を待つ
 static void listen_wait(uint32_t ms) {
   s_listen = ListenWaiting;
-  listen_timer_set(ms, listen_wait_end);
+  listen_timer_set(ms, listen_retry);
   show_screen(SCREEN_LISTEN);
+}
+
+// PKJS の準備ができたか、待つ上限が来た。待つのは起動ごとに 1 回だけで、このあとは待たずにマイクを頼む
+static void phone_ready(void) {
+  if (s_phone_ready) return;
+  s_phone_ready = true;
+  if (s_phone_timer) {
+    app_timer_cancel(s_phone_timer);
+    s_phone_timer = NULL;
+  }
+  listen_wait_end();
+}
+
+static void phone_ready_timeout(void *ctx) {
+  s_phone_timer = NULL;
+  phone_ready();
 }
 
 // アプリが自分で止めたとき以外に呼ばれる
@@ -1757,13 +1790,11 @@ static void start_listening(void) {
     speak_stop();
     s_listen_retried = false;
     if (!s_phone_ready && connection_service_peek_pebble_app_connection()) {
-      listen_wait(PHONE_READY_WAIT_MS);
+      listen_wait(0);
       return;
     }
-    if (listen_open_mic()) return;
-    // 標準の音声入力に任せる
   }
-  start_dictation();
+  listen_begin();
 }
 
 static void handle_listen_message(const char *msg) {
@@ -2271,12 +2302,7 @@ static void inbox_received_handler(DictionaryIterator *iter, void *ctx) {
   if (stt_tuple) {
     s_stt_own = stt_tuple->value->int32 != 0;
     persist_write_int(PERSIST_KEY_STT, s_stt_own ? 1 : 0);
-    bool first = !s_phone_ready;
-    s_phone_ready = true;
-    if (first && s_listen == ListenWaiting) {
-      listen_timer_set(0, NULL);
-      listen_wait_end(NULL);
-    }
+    phone_ready();
   }
   Tuple *listen_tuple = dict_find(iter, KEY_LISTEN);
   if (listen_tuple) handle_listen_message(listen_tuple->value->cstring);
@@ -2670,11 +2696,13 @@ static void init(void) {
   wakeup_service_subscribe(wakeup_handler);
 
   // 聞き取りの開始と結果はイベントで動くので、イベントループに入ってから始める
+  s_phone_timer = app_timer_register(PHONE_READY_WAIT_MS, phone_ready_timeout, NULL);
   if (launched_by_down_hold()) app_timer_register(1, launch_listen, NULL);
 }
 
 static void deinit(void) {
   listen_cancel();
+  if (s_phone_timer) app_timer_cancel(s_phone_timer);
   app_wait_end(NULL);
   pcm_player_deinit();
   if (s_speak_light) light_enable(false);
