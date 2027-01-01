@@ -23,8 +23,9 @@ pebble install --phone <phone IP>   # or: pebble install --emulator emery
 ```
 
 On install, the Pebble app asks you to allow the app's permissions: internet access to the hosts listed
-below, your location (optional), and the watch microphone (optional; needed only for speech
-recognition with OpenAI, see below).
+below, your location (optional), the watch microphone (optional; needed only for speech
+recognition with OpenAI, see below), and reading the list of installed apps and opening other apps (both optional;
+asked the first time you use them).
 
 Then open the app's settings in the Pebble phone app, enter your API key, and choose whether answers are
 read aloud. The key is stored only in the app's storage on your phone; the settings page does not send it
@@ -37,6 +38,11 @@ recognize, one per line. This needs SDK 4.44 and watch firmware 4.44.3 or later.
 If you assign the app to a hold of the DOWN button in the watch's Quick Launch settings, it starts listening as
 soon as it opens. Opened any other way, it starts on the home menu.
 
+To open other watch apps from the home menu, tick them in the settings (up to five). The list shows the apps
+installed in the Pebble app; it is passed to the settings page inside your phone and not sent anywhere. This needs
+Pebble app 2.0.0 or later and a connected phone. The first time, allow it in the notification and open the
+settings again.
+
 ## Where your data goes
 
 - **OpenAI** (`api.openai.com`): what you say to the watch (as text) and the recent conversation. If you turn on
@@ -46,8 +52,9 @@ soon as it opens. Opened any other way, it starts on the home menu.
 - **GitHub** (`raw.githubusercontent.com`): on first use of reading aloud, the awa-tts files (about 80 KB)
   are downloaded once from a fixed commit and checked by SHA-256.
 - **GitHub Pages** (`kukai.github.io`): the settings page. Only whether a key is set and the on/off
-  settings are passed in its URL, never the key. Your list of names is passed after `#`, which browsers do not
-  send to the server.
+  settings are passed in its URL, never the key. Your list of names, the names and
+  UUIDs of the watch apps installed in the Pebble app, and which of them you chose are passed after `#`, which
+  browsers do not send to the server.
 
 ## Known limitations
 

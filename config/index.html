@@ -50,6 +50,14 @@
     <div class="note">人名、地名、製品名など。聞き取りのヒントとしてOpenAIに送ります。スマホの中だけに保存します。</div>
   </div>
 
+  <!-- 別のアプリを開ける版のアプリ（#...&apps= を付けてくる）だけに出す -->
+  <div id="appBox" style="display:none">
+    <label>ホームに出すほかのアプリ（5つまで）</label>
+    <div class="note">ウォッチのホームに行が増え、選ぶとそのアプリを開きます。選んだアプリはスマホとウォッチの中だけに保存します。</div>
+    <div class="note" id="appNote" style="display:none"></div>
+    <div id="appList" style="margin-bottom:24px"></div>
+  </div>
+
   <button id="saveBtn" onclick="doSave()">保存</button>
   <button id="cancelBtn" onclick="doCancel()">キャンセル</button>
 
@@ -67,6 +75,12 @@
       document.getElementById('hint').textContent = 'APIキーは設定済みです（変えないときは空欄のまま保存）';
     }
 
+    // # より後ろの値。付いていなければ null
+    function getHash(name) {
+      var m = location.hash.match(new RegExp('[#&]' + name + '=([^&]*)'));
+      return m ? decodeURIComponent(m[1]) : null;
+    }
+
     var returnTo = getParam('return_to') || 'pebblejs://close';
     var speakParam = getParam('speak');
     document.getElementById('speak').checked = speakParam !== '0';
@@ -75,9 +89,75 @@
     if (sttParam !== '') {
       document.getElementById('sttBox').style.display = '';
       document.getElementById('stt').checked = sttParam === '1';
-      var words = location.hash.match(/^#words=(.*)$/);
-      document.getElementById('words').value = words ? decodeURIComponent(words[1]) : '';
+      document.getElementById('words').value = getHash('words') || '';
     }
+
+    // 一覧が読めなかったときに出す文。ok のときは何も出さない
+    var APP_NOTES = {
+      wait: 'アプリの一覧をまだ読めていません。許可を求める通知が出ていたら許可して、設定を開き直してください。',
+      denied: 'アプリの一覧を読む許可がありません。PebbleアプリでWristAgentに許可してから、設定を開き直してください。',
+      old: 'アプリの一覧を読めません。Pebbleアプリを新しくしてください。',
+      error: 'アプリの一覧を読めませんでした。設定を開き直してください。'
+    };
+    var APP_MAX = 5;
+    var appBoxes = null;  // [{ app: [uuid, 名前], input: チェックボックス }]。null なら対応していない版
+
+    // 選んでいるアプリを上に、残りを名前の順に。一覧にもうないアプリも、外せるように出す
+    function showApps(data) {
+      var on = data.on || [];
+      var all = data.all || [];
+      var chosen = {};
+      var names = {};
+      var i;
+      for (i = 0; i < all.length; i++) names[all[i][0]] = all[i][1];
+      var apps = [];
+      for (i = 0; i < on.length; i++) {
+        chosen[on[i][0]] = true;
+        apps.push([on[i][0], names[on[i][0]] || on[i][1]]);
+      }
+      var rest = all.filter(function(app) { return !chosen[app[0]]; });
+      rest.sort(function(a, b) { return a[1].localeCompare(b[1]); });
+      apps = apps.concat(rest);
+
+      appBoxes = [];
+      document.getElementById('appBox').style.display = '';
+      var note = APP_NOTES[data.state] || (apps.length ? '' : 'ほかのアプリが入っていません。');
+      if (note) {
+        document.getElementById('appNote').style.display = '';
+        document.getElementById('appNote').textContent = note;
+      }
+      var listBox = document.getElementById('appList');
+      for (i = 0; i < apps.length; i++) {
+        var row = document.createElement('div');
+        var label = document.createElement('label');
+        var input = document.createElement('input');
+        row.className = 'toggle';
+        input.type = 'checkbox';
+        input.id = 'app' + i;
+        input.checked = !!chosen[apps[i][0]];
+        input.onchange = limitApps;
+        label.htmlFor = input.id;
+        label.textContent = apps[i][1];  // ほかの人が付けた名前なので、HTML としては扱わない
+        row.appendChild(label);
+        row.appendChild(input);
+        listBox.appendChild(row);
+        appBoxes.push({ app: apps[i], input: input });
+      }
+      limitApps();
+    }
+
+    function chosenApps() {
+      return appBoxes.filter(function(box) { return box.input.checked; })
+        .map(function(box) { return box.app; });
+    }
+
+    // 上限まで選んだら、残りは選べなくする
+    function limitApps() {
+      var full = chosenApps().length >= APP_MAX;
+      appBoxes.forEach(function(box) { box.input.disabled = full && !box.input.checked; });
+    }
+
+    if (getHash('apps') !== null) showApps(JSON.parse(getHash('apps')));
 
     function doSave() {
       var key = document.getElementById('apiKey').value.trim();
@@ -86,6 +166,7 @@
         result.stt = document.getElementById('stt').checked;
         result.words = document.getElementById('words').value;
       }
+      if (appBoxes) result.apps = chosenApps();
       if (key) result.apiKey = key;
       else if (!current) { alert('APIキーを入力してください'); return; }
       document.location = returnTo + '#' + encodeURIComponent(JSON.stringify(result));

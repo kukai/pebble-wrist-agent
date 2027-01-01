@@ -27,6 +27,9 @@
 #define KEY_STT             17  // phone -> watch: 音声入力の方式。1 = 自前、0 = 標準の Dictation
 #define KEY_LISTEN          18  // phone -> watch: "end"（話し終わり） | "nospeech" | "err:<理由>"
 #define KEY_HEARD           19  // phone -> watch: 聞き取った文
+// 別のアプリを開く（ADR-053）
+#define KEY_APPS            20  // phone -> watch: ホームに出すアプリの一覧（handle_apps() 参照）。空なら行を出さない
+#define KEY_APP_STATUS      21  // phone -> watch: 開けなかったときに出す文
 
 #define SPEAK_FORMAT        SpeakerPcmFormat_16kHz_16bit  // 8bit の量子化の雑音を避ける（送る量は倍、ADR-044）
 #define SPEAK_VOLUME        50    // 音量の初期値（設定メニューで変更、ADR-038）
@@ -34,6 +37,7 @@
 #define PERSIST_KEY_VOLUME  300
 #define PERSIST_KEY_SPEED   301
 #define PERSIST_KEY_STT     302   // 前回受け取った KEY_STT。起動直後、PKJS の準備前から使う
+#define PERSIST_KEY_APPS    303  // 前回受け取った KEY_APPS
 #define SPEAK_SPEED         125   // 話す速さの初期値（百分率）
 #define INBOX_SIZE_MAX      8192  // PCM を載せるため（ADR-036 で ADR-004 の 512 を上書き）
 #define OUTBOX_SIZE_MAX     1024  // 読み上げる文（最大 512 bytes）を送るため（ADR-038）
@@ -50,6 +54,14 @@
 #define PHONE_READY_WAIT_MS   8000   // PKJS の準備ができた合図（KEY_STT）を待つ上限。最初に待ち始めたときから数える
 #define LISTEN_RETRY_MS       1000   // スマホ側に断られたとき、1 回だけやり直すまでの間
 #define LISTEN_EARLY_STOP_MS  1500   // 始まってすぐスマホ側に止められたとみなす長さ
+
+// 別のアプリを開く（ADR-053）。開くとこのアプリは閉じるので、どちらも残っているときだけ動く
+#define APP_MAX             5      // 設定ページと PKJS（open_app.js）でも同じ数に止める
+#define APP_ID_LEN          8      // UUID の先頭 8 桁。元の UUID は PKJS が覚えている
+#define APP_NAME_SIZE       31     // 名前は UTF-8 で 30 バイトまで
+#define APP_LIST_SIZE       200    // KEY_APPS の全体
+#define APP_ASK_MS          3000   // まだ開かなければ、許可の返事を待っているとみなして案内する
+#define APP_GIVE_UP_MS      15000  // 許可の待ち時間は Pebble アプリ側で 10 秒
 
 // ---------------------------------------------------------------------------
 // Buffer sizes
@@ -146,6 +158,7 @@ static const char *no_subtitle(void);
 static GBitmap *s_icon_weather;
 
 // 将来の項目追加は配列への追記だけで済む。
+// 設定で選んだ別のアプリの行は、ここには入れず HOME_APP_ROW の位置に差し込む（home_app() 参照）
 static const MenuRow s_home_rows[] = {
   { "\xe8\xa9\xb1\xe3\x81\x99", menu_row_talk, talk_subtitle, NULL },
   // UTF-8: "話す"
@@ -161,6 +174,15 @@ static const MenuRow s_home_rows[] = {
   { "\xe8\xa8\xad\xe5\xae\x9a", menu_item_settings, settings_row_subtitle, NULL },
   // UTF-8: "設定"
 };
+#define HOME_APP_ROW 4  // 「ストップウォッチ」の下
+
+// ホームから開く別のアプリ（ADR-053）
+typedef struct {
+  char id[APP_ID_LEN + 1];
+  char name[APP_NAME_SIZE];
+} HomeApp;
+static HomeApp s_apps[APP_MAX];
+static int     s_app_count;
 
 // ---------------------------------------------------------------------------
 // Screen states
@@ -309,6 +331,7 @@ static void listen_cancel(void);
 static void refresh_listen_screen(void);
 static void refresh_transcribe_screen(void);
 static void refresh_stt_fail_screen(void);
+static bool send_command(const char *command);
 static void send_reset_command(void);
 static void refresh_answer_screen(void);
 static void refresh_weather_screen(void);
@@ -615,14 +638,38 @@ static uint16_t menu_get_num_sections(MenuLayer *menu, void *ctx) {
   return 1;
 }
 
+static uint16_t home_row_count(void) {
+  return ARRAY_LENGTH(s_home_rows) + s_app_count;
+}
+
+// index 番目の行が別のアプリならそれ。そうでなければ NULL
+static const HomeApp *home_app(uint16_t index) {
+  if (index < HOME_APP_ROW || index >= HOME_APP_ROW + s_app_count) return NULL;
+  return &s_apps[index - HOME_APP_ROW];
+}
+
+// index 番目の行。別のアプリの行と範囲の外は NULL
+static const MenuRow *home_row(uint16_t index) {
+  if (home_app(index)) return NULL;
+  if (index >= HOME_APP_ROW) index -= s_app_count;
+  return index < ARRAY_LENGTH(s_home_rows) ? &s_home_rows[index] : NULL;
+}
+
 static uint16_t menu_get_num_rows(MenuLayer *menu, uint16_t section, void *ctx) {
-  return (uint16_t)ARRAY_LENGTH(s_home_rows);
+  return home_row_count();
 }
 
 static void menu_draw_row(GContext *ctx, const Layer *cell_layer,
                           MenuIndex *index, void *data) {
-  if (index->row >= ARRAY_LENGTH(s_home_rows)) return;
-  const MenuRow *row = &s_home_rows[index->row];
+  const HomeApp *app = home_app(index->row);
+  if (app) {
+    menu_cell_basic_draw(ctx, cell_layer, app->name,
+                         "\xe3\x82\xa2\xe3\x83\x97\xe3\x83\xaa\xe3\x82\x92\xe9\x96\x8b\xe3\x81\x8f", NULL);
+    // UTF-8: "アプリを開く"
+    return;
+  }
+  const MenuRow *row = home_row(index->row);
+  if (!row) return;
   GBitmap *icon = row->icon ? *row->icon : NULL;
   menu_cell_basic_draw(ctx, cell_layer, row->title, row->subtitle(), icon);
 }
@@ -1073,6 +1120,128 @@ static void menu_row_talk(void) {
   start_listening();
 }
 
+// ---------------------------------------------------------------------------
+// 別のアプリを開く（ADR-053）。ウォッチだけでは開けないので、PKJS に頼む
+// ---------------------------------------------------------------------------
+static AppTimer *s_app_timer;       // NULL = 開くのを待っていない
+static int       s_app_dropped;     // 待つのをやめたが、失敗の知らせがまだ来ていない依頼の数
+static char      s_app_status[64];  // PKJS から届いた、開けなかった理由
+
+static void app_wait_end(const char *status) {
+  if (s_app_timer) {
+    app_timer_cancel(s_app_timer);
+    s_app_timer = NULL;
+  }
+  if (status) set_home_status(status);
+}
+
+static void app_give_up(void *ctx) {
+  s_app_timer = NULL;
+  set_home_status("\xe9\x96\x8b\xe3\x81\x91\xe3\x81\xbe\xe3\x81\x9b\xe3\x82\x93\xe3\x81\xa7\xe3\x81\x97\xe3\x81\x9f");
+  // UTF-8: "開けませんでした"
+}
+
+static void app_ask(void *ctx) {
+  s_app_timer = app_timer_register(APP_GIVE_UP_MS - APP_ASK_MS, app_give_up, NULL);
+  set_home_status("\xe8\xa8\xb1\xe5\x8f\xaf\xe3\x81\xae\xe9\x80\x9a\xe7\x9f\xa5\xe3\x82\x92\xe7\xa2\xba\xe8\xaa\x8d");
+  // UTF-8: "許可の通知を確認"
+}
+
+static void app_no_phone(void) {
+  app_wait_end("\xe3\x82\xb9\xe3\x83\x9e\xe3\x83\x9b\xe3\x81\xa8\xe6\x9c\xaa\xe6\x8e\xa5\xe7\xb6\x9a");
+  // UTF-8: "スマホと未接続"
+}
+
+static void menu_item_app(const HomeApp *app) {
+  if (s_app_timer) return;  // もう頼んである
+  if (!connection_service_peek_pebble_app_connection()) {
+    app_no_phone();
+    return;
+  }
+  char command[sizeof("open_app:") + APP_ID_LEN];
+  snprintf(command, sizeof(command), "open_app:%s", app->id);
+  if (!send_command(command)) {  // ほかのメッセージを送っている途中など。もう一度押せば開ける
+    app_wait_end("\xe3\x82\x82\xe3\x81\x86\xe4\xb8\x80\xe5\xba\xa6\xe6\x8a\xbc\xe3\x81\x97\xe3\x81\xa6");
+    // UTF-8: "もう一度押して"
+    return;
+  }
+  s_app_timer = app_timer_register(APP_ASK_MS, app_ask, NULL);
+  set_home_status("\xe9\x96\x8b\xe3\x81\x84\xe3\x81\xa6\xe3\x81\x84\xe3\x81\xbe\xe3\x81\x99\x2e\x2e\x2e");
+  // UTF-8: "開いています..."
+}
+
+// 1 行に 1 つ、UUID の先頭 8 桁のすぐ後ろに名前。形の違う行は飛ばす
+static void apps_parse(const char *list) {
+  s_app_count = 0;
+  while (*list && s_app_count < APP_MAX) {
+    const char *end = strchr(list, '\n');
+    size_t len = end ? (size_t)(end - list) : strlen(list);
+    size_t id_len = strspn(list, "0123456789abcdef");
+    if (id_len >= APP_ID_LEN && len > APP_ID_LEN && len - APP_ID_LEN < APP_NAME_SIZE) {
+      HomeApp *app = &s_apps[s_app_count++];
+      memcpy(app->id, list, APP_ID_LEN);
+      app->id[APP_ID_LEN] = '\0';
+      memcpy(app->name, list + APP_ID_LEN, len - APP_ID_LEN);
+      app->name[len - APP_ID_LEN] = '\0';
+    }
+    if (!end) break;
+    list = end + 1;
+  }
+}
+
+static void apps_load(void) {
+  char list[APP_LIST_SIZE];
+  if (!persist_exists(PERSIST_KEY_APPS)) return;
+  persist_read_string(PERSIST_KEY_APPS, list, sizeof(list));
+  apps_parse(list);
+}
+
+static void handle_apps(const char *list) {
+  char saved[APP_LIST_SIZE] = "";
+  if (strlen(list) >= sizeof(saved)) return;
+  if (persist_exists(PERSIST_KEY_APPS)) persist_read_string(PERSIST_KEY_APPS, saved, sizeof(saved));
+  if (strcmp(list, saved) == 0) return;
+  persist_write_string(PERSIST_KEY_APPS, list);
+  if (!s_home_menu_layer) {  // 閉じる途中
+    apps_parse(list);
+    return;
+  }
+
+  // 行の数が変わっても、選んでいる項目を変えない。その項目がなくなったら先頭に戻す
+  uint16_t selected = menu_layer_get_selected_index(s_home_menu_layer).row;
+  const MenuRow *row = home_row(selected);
+  char id[APP_ID_LEN + 1] = "";
+  if (home_app(selected)) strcpy(id, home_app(selected)->id);
+  apps_parse(list);
+  uint16_t moved = 0;
+  for (uint16_t i = 0; i < home_row_count(); i++) {
+    const HomeApp *app = home_app(i);
+    if (app ? strcmp(app->id, id) == 0 : home_row(i) == row) {
+      moved = i;
+      break;
+    }
+  }
+  refresh_home_menu();
+  if (moved != selected) {
+    menu_layer_set_selected_index(s_home_menu_layer, MenuIndex(0, moved), MenuRowAlignCenter, false);
+  }
+}
+
+// 失敗の知らせが来た。待つのをやめた依頼のものなら false。知らせは頼んだ順に来るとみなす
+static bool app_failed(void) {
+  if (s_app_dropped == 0) return true;
+  s_app_dropped--;
+  return false;
+}
+
+static void handle_app_status(const char *status) {
+  if (!app_failed()) return;
+  if (!s_app_timer) return;  // あきらめたあとに届いた
+  strncpy(s_app_status, status, sizeof(s_app_status) - 1);
+  s_app_status[sizeof(s_app_status) - 1] = '\0';
+  app_wait_end(s_app_status);
+}
+
 static void menu_item_history(void) {
   if (s_hist_len > 0) {
     s_hist_view = s_hist_len - 1;
@@ -1142,8 +1311,18 @@ static void menu_item_weather(void) {
 }
 
 static void menu_select_callback(MenuLayer *menu, MenuIndex *index, void *ctx) {
-  if (index->row >= ARRAY_LENGTH(s_home_rows)) return;
-  s_home_rows[index->row].callback();
+  const HomeApp *app = home_app(index->row);
+  if (app) {
+    menu_item_app(app);
+    return;
+  }
+  // 別の操作を始めたら、開くのを待つのをやめる。あとから届く文で、その操作の表示を消さない
+  if (s_app_timer) {
+    s_app_dropped++;
+    app_wait_end("");
+  }
+  const MenuRow *row = home_row(index->row);
+  if (row) row->callback();
 }
 
 // ---------------------------------------------------------------------------
@@ -1464,7 +1643,7 @@ static void start_dictation(void) {
   }
 }
 
-static bool send_listen_command(const char *command) {
+static bool send_command(const char *command) {
   DictionaryIterator *out;
   if (app_message_outbox_begin(&out) != APP_MSG_OK) return false;
   dict_write_cstring(out, KEY_COMMAND, command);
@@ -1489,7 +1668,7 @@ static void listen_cancel(void) {
   bool asked = s_listen != ListenWaiting;
   listen_reset();
   if (!asked) return;  // まだ何も頼んでいない
-  send_listen_command("listen_cancel");  // 届かなくても、次の聞き取りの開始で捨てられる
+  send_command("listen_cancel");  // 届かなくても、次の聞き取りの開始で捨てられる
 }
 
 static void listen_to_home(const char *status) {
@@ -1508,7 +1687,7 @@ static void stt_fail(const char *reason) {
 
 static void transcribe_timeout(void *ctx) {
   s_listen_timer = NULL;
-  send_listen_command("listen_cancel");
+  send_command("listen_cancel");
   stt_fail("no reply");
 }
 
@@ -1671,7 +1850,7 @@ static void handle_heard(const char *text) {
 
 static void listen_select_click(ClickRecognizerRef ref, void *ctx) {
   if (s_listen != ListenOn) return;
-  if (send_listen_command("listen_end")) enter_transcribe();  // 送れなければ、話し終わりの判定に任せる
+  if (send_command("listen_end")) enter_transcribe();  // 送れなければ、話し終わりの判定に任せる
 }
 
 static void listen_back_click(ClickRecognizerRef ref, void *ctx) {
@@ -1685,7 +1864,7 @@ static void listen_click_config(void *ctx) {
 
 // 同じ音声をもう一度送る
 static void stt_fail_select_click(ClickRecognizerRef ref, void *ctx) {
-  if (send_listen_command("listen_retry")) enter_transcribe();
+  if (send_command("listen_retry")) enter_transcribe();
 }
 
 // 自前の認識が使えないときなので、言い直しは標準の音声入力で開く
@@ -1713,7 +1892,7 @@ static void home_back_click(ClickRecognizerRef r, void *ctx) {
 // MenuLayer の既定の UP/DOWN（末尾/先頭で止まる）を上書きする。
 static void home_up_click(ClickRecognizerRef r, void *ctx) {
   MenuIndex idx = menu_layer_get_selected_index(s_home_menu_layer);
-  idx.row = (idx.row == 0) ? (uint16_t)(ARRAY_LENGTH(s_home_rows) - 1) : idx.row - 1;
+  idx.row = (idx.row == 0) ? (uint16_t)(home_row_count() - 1) : idx.row - 1;
   // MenuRowAlignNone だと選択行が切り替わってもビューポートがスクロールせず、
   // どの行が選ばれているか画面上わからなくなるため Center を指定する。
   menu_layer_set_selected_index(s_home_menu_layer, idx, MenuRowAlignCenter, true);
@@ -1721,7 +1900,7 @@ static void home_up_click(ClickRecognizerRef r, void *ctx) {
 
 static void home_down_click(ClickRecognizerRef r, void *ctx) {
   MenuIndex idx = menu_layer_get_selected_index(s_home_menu_layer);
-  idx.row = ((size_t)idx.row + 1 >= ARRAY_LENGTH(s_home_rows)) ? 0 : idx.row + 1;
+  idx.row = (idx.row + 1 >= home_row_count()) ? 0 : idx.row + 1;
   menu_layer_set_selected_index(s_home_menu_layer, idx, MenuRowAlignCenter, true);
 }
 
@@ -2160,6 +2339,10 @@ static void inbox_received_handler(DictionaryIterator *iter, void *ctx) {
   if (listen_tuple) handle_listen_message(listen_tuple->value->cstring);
   Tuple *heard_tuple = dict_find(iter, KEY_HEARD);
   if (heard_tuple) handle_heard(heard_tuple->value->cstring);
+  Tuple *apps_tuple = dict_find(iter, KEY_APPS);
+  if (apps_tuple) handle_apps(apps_tuple->value->cstring);
+  Tuple *app_status_tuple = dict_find(iter, KEY_APP_STATUS);
+  if (app_status_tuple) handle_app_status(app_status_tuple->value->cstring);
 
   Tuple *resp_tuple   = dict_find(iter, KEY_RESPONSE);
   Tuple *status_tuple = dict_find(iter, KEY_STATUS);
@@ -2232,6 +2415,10 @@ static void outbox_failed_handler(DictionaryIterator *iter, AppMessageResult rea
   Tuple *cmd = dict_find(iter, KEY_COMMAND);
   if (cmd && strcmp(cmd->value->cstring, "speak_stop") == 0) return;
   if (cmd && strcmp(cmd->value->cstring, "listen_cancel") == 0) return;
+  if (cmd && strncmp(cmd->value->cstring, "open_app:", 9) == 0) {
+    if (app_failed()) app_no_phone();
+    return;
+  }
 
   snprintf(s_status_buf, sizeof(s_status_buf), "outbox err %d", (int)reason);
   set_home_status(s_status_buf);
@@ -2489,6 +2676,7 @@ static void init(void) {
     if (v >= 50 && v <= 200) s_speed = (uint8_t)v;
   }
   if (persist_exists(PERSIST_KEY_STT)) s_stt_own = persist_read_int(PERSIST_KEY_STT) == 1;
+  apps_load();
 
   app_message_register_inbox_received(inbox_received_handler);
   app_message_register_outbox_failed(outbox_failed_handler);
@@ -2545,6 +2733,7 @@ static void init(void) {
 static void deinit(void) {
   listen_cancel();
   if (s_phone_timer) app_timer_cancel(s_phone_timer);
+  app_wait_end(NULL);
   pcm_player_deinit();
   if (s_speak_light) light_enable(false);
   stop_alarm_vibration();

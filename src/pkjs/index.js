@@ -23,6 +23,9 @@ var KEY_SPEAK_SPEED     = 16;   // watch -> phone: 話す速さ（百分率。12
 var KEY_STT             = 17;   // phone -> watch: 音声入力の方式。1 = 自前、0 = 標準の Dictation
 var KEY_LISTEN          = 18;   // phone -> watch: 'end'（話し終わり） | 'nospeech' | 'err:<理由>'
 var KEY_HEARD           = 19;   // phone -> watch: 聞き取った文
+// 別のアプリを開く（ADR-053）
+var KEY_APPS            = 20;   // phone -> watch: ホームに出すアプリの一覧（open_app.js の forWatch）。空なら行を出さない
+var KEY_APP_STATUS      = 21;   // phone -> watch: 開けなかったときに出す文
 
 // 音声合成は PKJS の中の awa-tts（ADR-044、SPECS.md 12 章）。オン・オフは設定ページ（既定はオン）。
 var SPEAK_SETTING = 'speak_enabled';  // '0' ならオフ。未設定はオン
@@ -31,7 +34,12 @@ var SPEAK_SETTING = 'speak_enabled';  // '0' ならオフ。未設定はオン
 var STT_SETTING = 'stt_own';          // '1' なら自前（gpt-transcribe）
 var STT_WORDS_SETTING = 'stt_words';
 
+// ホームから開く別のアプリ。設定ページで選んだ [[uuid, 名前], ...] の JSON
+var APPS_SETTING = 'open_apps';
+var APP_LIST_WAIT_MS = 3000;  // 設定ページを開く前に、アプリの一覧を待つ上限
+
 var awaTts = require('./awa_tts');
+var openApp = require('./open_app');
 var stt = require('./stt');
 var speechText = require('./speech_text');
 var createSender = require('./pcm_sender').createSender;
@@ -636,10 +644,24 @@ function sttOwn() {
   return localStorage.getItem(STT_SETTING) === '1';
 }
 
-function sendSttMode() {
+// ウォッチが覚えておく設定。起動時と、設定を保存したときに送る
+function sendSettings() {
   var dict = {};
   dict[KEY_STT] = sttOwn() ? 1 : 0;
-  sendWithRetry(dict, 'stt mode');
+  dict[KEY_APPS] = openApp.forWatch(chosenApps());
+  sendWithRetry(dict, 'settings');
+}
+
+function chosenApps() {
+  return openApp.chosen(localStorage.getItem(APPS_SETTING) || '[]');
+}
+
+function handleOpenApp(id) {
+  openApp.open(Pebble, openApp.findUuid(chosenApps(), id), function(text) {
+    var dict = {};
+    dict[KEY_APP_STATUS] = text;
+    sendWithRetry(dict, 'app status');
+  });
 }
 
 function sendListen(msg) {
@@ -693,7 +715,7 @@ function handleQuery(text) {
 Pebble.addEventListener('ready', function() {
   var stored = localStorage.getItem('openai_api_key');
   console.log('[WA] ready. ls_key=' + (stored ? stored.substring(0, 7) + '...(len=' + stored.length + ')' : 'null'));
-  sendSttMode();
+  sendSettings();
   // 読み上げがオンなら、最初の回答より前にモデルを用意しておく（起動直後の通信と重ならないよう少し待つ）
   if (speakEnabled()) {
     setTimeout(function() { awaTts.prepare(); }, 3000);
@@ -728,6 +750,8 @@ Pebble.addEventListener('appmessage', function(e) {
   if (command === 'listen_end') listener.end();
   if (command === 'listen_retry') listener.retry();
 
+  if (/^open_app:/.test(command)) handleOpenApp(command.substring(9));
+
   if (query !== undefined) {
     handleQuery(String(query));
   }
@@ -739,21 +763,34 @@ Pebble.addEventListener('appmessage', function(e) {
 
 });
 
+var configOpening = false;  // アプリの一覧を待っている間に、もう一度押された分は無視する
+
+// 一覧が読めなくても、必ず 1 回 openURL する（Pebble アプリは 10 秒しか待たない）
 Pebble.addEventListener('showConfiguration', function() {
   console.log('[WA] showConfiguration fired');
+  if (configOpening) return;
+  configOpening = true;
+  openApp.list(Pebble, APP_LIST_WAIT_MS, function(state, apps) {
+    configOpening = false;
+    openConfig(state, apps);
+  });
+});
+
+function openConfig(state, apps) {
   // キーそのものは URL に載せない（設定ページのサーバーに届くため）。設定済みかどうかだけ渡す
   var hasKey = !!localStorage.getItem('openai_api_key');
   var url = 'https://kukai.github.io/pebble-wrist-agent/config/' +
-            '?v=10' +
+            '?v=12' +
             '&return_to=' + encodeURIComponent('pebblejs://close') +
             '&has_key=' + (hasKey ? '1' : '0') +
             '&speak=' + (speakEnabled() ? '1' : '0') +
             '&stt=' + (sttOwn() ? '1' : '0') +
-            // 名前の一覧は # の後ろに置く（# より後ろは設定ページのサーバーに送られない）
-            '#words=' + encodeURIComponent(localStorage.getItem(STT_WORDS_SETTING) || '');
+            // 名前の一覧とアプリの一覧は # の後ろに置く（# より後ろは設定ページのサーバーに送られない）
+            '#words=' + encodeURIComponent(localStorage.getItem(STT_WORDS_SETTING) || '') +
+            '&apps=' + encodeURIComponent(JSON.stringify({ state: state, on: chosenApps(), all: apps }));
   console.log('[WA] openURL called');
   Pebble.openURL(url);
-});
+}
 
 Pebble.addEventListener('webviewclosed', function(e) {
   console.log('[WA] webviewclosed len=' + (e.response ? e.response.length : 0));
@@ -774,8 +811,11 @@ Pebble.addEventListener('webviewclosed', function(e) {
     }
     if (config.stt !== undefined) {
       localStorage.setItem(STT_SETTING, config.stt ? '1' : '0');
-      sendSttMode();
     }
+    if (config.apps !== undefined) {
+      localStorage.setItem(APPS_SETTING, JSON.stringify(openApp.chosen(config.apps)));
+    }
+    sendSettings();
     if (config.apiKey) {
       console.log('[WA] writing key prefix=' + config.apiKey.substring(0, 7));
       localStorage.setItem('openai_api_key', config.apiKey);
