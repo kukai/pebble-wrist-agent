@@ -46,6 +46,10 @@
 // 自前の聞き取り（ADR-051）。どちらも PKJS から何も届かないときの保険で、ふだんは PKJS が先に終える
 #define LISTEN_TIMEOUT_MS     25000  // 許可待ち・聞き取り（PKJS の上限は 15 秒）
 #define TRANSCRIBE_TIMEOUT_MS 30000  // 文字にする（PKJS は 12 秒 x 2 回）
+// 起動の直後は、スマホ側がこのアプリの PKJS を立ち上げるまで、マイクを頼んでもすぐ断られる（ADR-052）
+#define PHONE_READY_WAIT_MS   8000   // PKJS の準備ができた合図（KEY_STT）を待つ上限。最初に待ち始めたときから数える
+#define LISTEN_RETRY_MS       1000   // スマホ側に断られたとき、1 回だけやり直すまでの間
+#define LISTEN_EARLY_STOP_MS  1500   // 始まってすぐスマホ側に止められたとみなす長さ
 
 // ---------------------------------------------------------------------------
 // Buffer sizes
@@ -260,9 +264,19 @@ static char      s_answer_display[HIST_Q_SIZE + HIST_A_SIZE + 8];
 static char      s_answer_title_text[16];
 
 // 自前の聞き取り（ADR-051）
-typedef enum { ListenOff, ListenStarting, ListenOn, ListenTranscribing } ListenState;
+typedef enum {
+  ListenOff,
+  ListenWaiting,       // スマホ側の準備か、やり直しを待っている。マイクはまだ頼んでいない
+  ListenStarting,
+  ListenOn,
+  ListenTranscribing,
+} ListenState;
 static ListenState s_listen;
 static AppTimer   *s_listen_timer;
+static bool        s_phone_ready;    // この起動で KEY_STT を受け取ったか、待つ上限が来た
+static AppTimer   *s_phone_timer;
+static bool        s_listen_retried;  // この聞き取りで、もうやり直した
+static int64_t     s_listen_on_ms;    // 音声が流れ始めた時刻
 static bool        s_stt_own;     // 自前の音声認識を使う（PKJS の設定から届く）
 static char        s_stt_err[96];
 
@@ -290,6 +304,7 @@ static void send_query(void);
 static void heard_cancel(void);
 static void refresh_heard_screen(void);
 static void start_listening(void);
+static void mic_stopped(MicStreamStopReason reason, void *ctx);
 static void listen_cancel(void);
 static void refresh_listen_screen(void);
 static void refresh_transcribe_screen(void);
@@ -1471,7 +1486,9 @@ static void listen_reset(void) {
 // 途中でやめる。PKJS にも、ためた音声と要求を捨てさせる
 static void listen_cancel(void) {
   if (s_listen == ListenOff) return;
+  bool asked = s_listen != ListenWaiting;
   listen_reset();
+  if (!asked) return;  // まだ何も頼んでいない
   send_listen_command("listen_cancel");  // 届かなくても、次の聞き取りの開始で捨てられる
 }
 
@@ -1509,48 +1526,131 @@ static void listen_timeout(void *ctx) {
   // UTF-8: "聞き取りが中断"
 }
 
+static int64_t now_ms(void) {
+  time_t sec;
+  uint16_t ms;
+  time_ms(&sec, &ms);
+  return (int64_t)sec * 1000 + ms;
+}
+
 static void mic_started(void *ctx) {
   if (s_listen != ListenStarting) return;
   s_listen = ListenOn;
+  s_listen_on_ms = now_ms();
   refresh_listen_screen();
   light_enable_interaction();
+}
+
+static MicStreamStartResult listen_open_mic(void) {
+  s_listen = ListenStarting;
+  MicStreamStartResult result = mic_stream_to_phone_start((MicStreamHandlers){
+    .started = mic_started,
+    .stopped = mic_stopped,
+  }, NULL);
+  if (result != MicStreamStartOk) {
+    APP_LOG(APP_LOG_LEVEL_WARNING, "mic start: %d", (int)result);
+    s_listen = ListenOff;
+    return result;
+  }
+  listen_timer_set(LISTEN_TIMEOUT_MS, listen_timeout);
+  show_screen(SCREEN_LISTEN);
+  return result;
+}
+
+static void listen_begin(void) {
+  if (s_stt_own) {
+    MicStreamStartResult result = listen_open_mic();
+    if (result == MicStreamStartOk) return;
+    if (result == MicStreamStartErrNotForeground) {  // 待っている間に、通知などが前に出た
+      listen_to_home("\xe9\x80\x9a\xe7\x9f\xa5\xe3\x81\xaa\xe3\x81\xa9\xe3\x81\xa7\xe4\xb8\xad\xe6\x96\xad");
+      // UTF-8: "通知などで中断"
+      return;
+    }
+    // ほかの理由（古いファームウェア、スマホと未接続など）なら、標準の音声入力に任せる
+  }
+  if (s_current_screen == SCREEN_LISTEN) show_screen(SCREEN_HOME);
+  start_dictation();
+}
+
+static void listen_wait_end(void) {
+  if (s_listen != ListenWaiting) return;
+  listen_reset();
+  listen_begin();
+}
+
+static void listen_retry(void *ctx) {
+  s_listen_timer = NULL;
+  listen_wait_end();
+}
+
+// ms = 0 なら、phone_ready() を待つ
+static void listen_wait(uint32_t ms) {
+  s_listen = ListenWaiting;
+  listen_timer_set(ms, listen_retry);
+  show_screen(SCREEN_LISTEN);
+}
+
+// PKJS の準備ができたか、待つ上限が来た。待つのは起動ごとに 1 回だけで、このあとは待たずにマイクを頼む
+static void phone_ready(void) {
+  if (s_phone_ready) return;
+  s_phone_ready = true;
+  if (s_phone_timer) {
+    app_timer_cancel(s_phone_timer);
+    s_phone_timer = NULL;
+  }
+  listen_wait_end();
+}
+
+static void phone_ready_timeout(void *ctx) {
+  s_phone_timer = NULL;
+  phone_ready();
 }
 
 // アプリが自分で止めたとき以外に呼ばれる
 static void mic_stopped(MicStreamStopReason reason, void *ctx) {
   if (s_listen != ListenStarting && s_listen != ListenOn) return;
-  bool refused = s_listen == ListenStarting && reason == MicStreamStopReasonPhone;
-  APP_LOG(APP_LOG_LEVEL_WARNING, "mic stopped: %d", (int)reason);
+  bool starting = s_listen == ListenStarting;
+  bool phone = reason == MicStreamStopReasonPhone;
+  APP_LOG(APP_LOG_LEVEL_WARNING, "mic stopped: %d%s", (int)reason, starting ? " (starting)" : "");
+  if (phone && !s_listen_retried &&
+      (starting || now_ms() - s_listen_on_ms < LISTEN_EARLY_STOP_MS)) {
+    s_listen_retried = true;
+    listen_wait(LISTEN_RETRY_MS);
+    return;
+  }
   listen_cancel();
-  listen_to_home(refused
-      ? "\xe3\x83\x9e\xe3\x82\xa4\xe3\x82\xaf\xe3\x81\xae\xe8\xa8\xb1\xe5\x8f\xaf\xe3\x82\x92\xe7\xa2\xba\xe8\xaa\x8d"
-      : "\xe8\x81\x9e\xe3\x81\x8d\xe5\x8f\x96\xe3\x82\x8a\xe3\x81\x8c\xe4\xb8\xad\xe6\x96\xad");
-  // UTF-8: "マイクの許可を確認" / "聞き取りが中断"
+  // どこで止まったかを、実機の画面で見分けられるように文を分ける
+  if (phone && starting) {
+    listen_to_home("\xe3\x83\x9e\xe3\x82\xa4\xe3\x82\xaf\xe3\x81\xae\xe8\xa8\xb1\xe5\x8f\xaf\xe3\x82\x92\xe7\xa2\xba\xe8\xaa\x8d");
+    // UTF-8: "マイクの許可を確認"
+  } else if (phone) {
+    listen_to_home("\xe3\x82\xb9\xe3\x83\x9e\xe3\x83\x9b\xe5\x81\xb4\xe3\x81\xa7\xe4\xb8\xad\xe6\x96\xad");
+    // UTF-8: "スマホ側で中断"
+  } else if (reason == MicStreamStopReasonFocusLost) {
+    listen_to_home("\xe9\x80\x9a\xe7\x9f\xa5\xe3\x81\xaa\xe3\x81\xa9\xe3\x81\xa7\xe4\xb8\xad\xe6\x96\xad");
+    // UTF-8: "通知などで中断"
+  } else {
+    listen_to_home("\xe8\x81\x9e\xe3\x81\x8d\xe5\x8f\x96\xe3\x82\x8a\xe3\x81\x8c\xe4\xb8\xad\xe6\x96\xad");
+    // UTF-8: "聞き取りが中断"
+  }
 }
 
 static void start_listening(void) {
   if (s_stt_own) {
     listen_cancel();
     speak_stop();
-    s_listen = ListenStarting;
-    MicStreamStartResult result = mic_stream_to_phone_start((MicStreamHandlers){
-      .started = mic_started,
-      .stopped = mic_stopped,
-    }, NULL);
-    if (result == MicStreamStartOk) {
-      listen_timer_set(LISTEN_TIMEOUT_MS, listen_timeout);
-      show_screen(SCREEN_LISTEN);
+    s_listen_retried = false;
+    if (!s_phone_ready && connection_service_peek_pebble_app_connection()) {
+      if (!s_phone_timer) s_phone_timer = app_timer_register(PHONE_READY_WAIT_MS, phone_ready_timeout, NULL);
+      listen_wait(0);
       return;
     }
-    // 古いファームウェア、スマホと未接続など。標準の音声入力に任せる
-    APP_LOG(APP_LOG_LEVEL_WARNING, "mic start: %d", (int)result);
-    s_listen = ListenOff;
   }
-  start_dictation();
+  listen_begin();
 }
 
 static void handle_listen_message(const char *msg) {
-  if (s_listen == ListenOff) return;  // やめたあとに届いた
+  if (s_listen == ListenOff || s_listen == ListenWaiting) return;  // やめたあとに届いた
   if (strcmp(msg, "end") == 0) {
     if (s_listen != ListenTranscribing) enter_transcribe();
   } else if (strcmp(msg, "nospeech") == 0) {
@@ -1562,7 +1662,7 @@ static void handle_listen_message(const char *msg) {
 }
 
 static void handle_heard(const char *text) {
-  if (s_listen == ListenOff) return;
+  if (s_listen == ListenOff || s_listen == ListenWaiting) return;
   listen_reset();
   strncpy(s_query_buf, text, QUERY_BUF_SIZE - 1);
   s_query_buf[QUERY_BUF_SIZE - 1] = '\0';
@@ -2054,6 +2154,7 @@ static void inbox_received_handler(DictionaryIterator *iter, void *ctx) {
   if (stt_tuple) {
     s_stt_own = stt_tuple->value->int32 != 0;
     persist_write_int(PERSIST_KEY_STT, s_stt_own ? 1 : 0);
+    phone_ready();
   }
   Tuple *listen_tuple = dict_find(iter, KEY_LISTEN);
   if (listen_tuple) handle_listen_message(listen_tuple->value->cstring);
@@ -2363,6 +2464,19 @@ static void window_unload(Window *window) {
 // ---------------------------------------------------------------------------
 // App init / deinit
 // ---------------------------------------------------------------------------
+// クイック起動の DOWN 長押しで開かれたか。同じアプリをほかのボタンに割り当てても、
+// そちらはこれまでどおりホームから始まる（ADR-052）
+static bool launched_by_down_hold(void) {
+  return launch_reason() == APP_LAUNCH_QUICK_LAUNCH &&
+         launch_button() == BUTTON_ID_DOWN &&
+         launch_get_quick_launch_action() == APP_QUICK_LAUNCH_ACTION_HOLD;
+}
+
+static void launch_listen(void *ctx) {
+  // 起動の直後にタイマーが満了して ALARM が出ていたら、そちらを優先する
+  if (s_current_screen == SCREEN_HOME) start_listening();
+}
+
 static void init(void) {
   slots_load();
   history_load();
@@ -2423,10 +2537,14 @@ static void init(void) {
   sanitize_slots();
   refresh_home_menu();
   wakeup_service_subscribe(wakeup_handler);
+
+  // 聞き取りの開始と結果はイベントで動くので、イベントループに入ってから始める
+  if (launched_by_down_hold()) app_timer_register(1, launch_listen, NULL);
 }
 
 static void deinit(void) {
   listen_cancel();
+  if (s_phone_timer) app_timer_cancel(s_phone_timer);
   pcm_player_deinit();
   if (s_speak_light) light_enable(false);
   stop_alarm_vibration();

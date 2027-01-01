@@ -34,6 +34,9 @@ By default, your voice is turned into text by the Pebble system dictation. In th
 OpenAI's `gpt-transcribe`, which uses the same API key (billed by audio length), and add names it should
 recognize, one per line. This needs SDK 4.44 and watch firmware 4.44.3 or later.
 
+If you assign the app to a hold of the DOWN button in the watch's Quick Launch settings, it starts listening as
+soon as it opens. Opened any other way, it starts on the home menu.
+
 ## Where your data goes
 
 - **OpenAI** (`api.openai.com`): what you say to the watch (as text) and the recent conversation. If you turn on
