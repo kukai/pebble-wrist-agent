@@ -13,7 +13,10 @@ You need:
 - A Pebble watch on the `emery` platform (the only build target) with a microphone and speaker for voice
   input and reading aloud.
 - The Pebble app on your phone.
-- An OpenAI API key. Each question is a paid request to OpenAI (`gpt-6-luna`), billed to your key.
+- An OpenAI API key. Each question is a paid request to OpenAI (`gpt-6-luna`), billed to your key. When a question
+  needs recent information, the model also searches the web: up to 3 searches per question, each billed separately
+  (see [OpenAI's pricing](https://developers.openai.com/api/docs/pricing)). To change the limit, edit
+  `MAX_WEB_SEARCHES` in `src/pkjs/index.js` (0 turns web search off).
 
 Build and install with the Pebble SDK:
 
@@ -45,8 +48,9 @@ settings again.
 
 ## Where your data goes
 
-- **OpenAI** (`api.openai.com`): what you say to the watch (as text) and the recent conversation. If you turn on
-  speech recognition with OpenAI, also the recording of what you say and your list of names.
+- **OpenAI** (`api.openai.com`): what you say to the watch (as text) and the recent conversation. Web searches
+  run on OpenAI's side; the app itself does not contact the sites it finds. The app asks OpenAI not to store the
+  responses (`store: false`). If you turn on speech recognition with OpenAI, also the recording of what you say and your list of names.
 - **Open-Meteo** (`open-meteo.com`): for weather questions, the place name you asked about, or your phone's
   location if you did not name one.
 - **GitHub** (`raw.githubusercontent.com`): on first use of reading aloud, the awa-tts files (about 80 KB)
@@ -62,6 +66,8 @@ settings again.
   accents of uncommon words can be wrong.
 - No sound while the watch is muted or in Quiet Time. On iPhone, reading aloud with the Pebble app in the
   background depends on how long iOS lets the app run.
+- Answers from a web search show only the names of up to two source sites on the last line, because links cannot be
+  opened on the watch. That line is not read aloud.
 - Reading aloud needs a network connection the first time (to download awa-tts).
 - Tested only on `emery`.
 

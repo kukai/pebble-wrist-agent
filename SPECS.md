@@ -3,7 +3,7 @@
 > このファイルは現行仕様のスナップショット。仕様変更時に上書き更新する。
 > 決定の経緯は `docs/adr/ADR.md` を参照。
 
-最終更新: 2026-12-31
+最終更新: 2027-01-01
 
 ---
 
@@ -445,6 +445,7 @@ Watch → Phone: { KEY_COMMAND: "speak_stop" }        （画面を離れたと�
 - `conversationHistory` 配列（system メッセージを先頭に常駐）
 - 非 system メッセージの最大保持数: `MAX_HISTORY = 10`
 - 上限超過時は最古の非 system メッセージを削除
+- PKJS のメモリにだけ置き、保存しない。回答は、出典のリンクを外し「よみ:」の行を残した形で入れる
 - `reset` コマンドで system メッセージのみ残してリセット
 
 ## 6. タイマー・ストップウォッチ（スロット管理）
@@ -501,14 +502,15 @@ Watch → Phone: { KEY_COMMAND: "speak_stop" }        （画面を離れたと�
 
 | 項目           | 値                                              |
 |----------------|-------------------------------------------------|
-| エンドポイント | `https://api.openai.com/v1/chat/completions`    |
+| エンドポイント | `https://api.openai.com/v1/responses`（Responses API、ADR-054） |
 | モデル         | `gpt-6-luna`（ADR-049）                          |
-| max_completion_tokens | 400（回答と「よみ:」の行。12 章）          |
-| reasoning_effort | `none`（tools を Chat Completions で使う条件） |
-| タイムアウト   | 15,000 ms                                       |
-| system 指示    | "You are a helpful assistant on a smartwatch. Answer concisely in plain text. Do not use emoji or Markdown." + 今日の日付 + 「よみ:」の行の書き方（12 章） |
+| max_output_tokens | 800（回答と「よみ:」の行、検索の言葉、出典のリンク。12 章） |
+| reasoning.effort | `none`                                        |
+| store          | `false`（応答を OpenAI に保存させない）          |
+| タイムアウト   | 30,000 ms（1 回の問い合わせごと）                |
+| system 指示    | `instructions` で渡す。"You are a helpful assistant on a smartwatch. Answer concisely in plain text. Do not use emoji or Markdown." + web検索の使いどころ（7.3） + 今日の日付 + 「よみ:」の行の書き方（12 章） |
 | リトライ       | NACK 時 500 ms 後に 1 回再送（sendWithRetry）   |
-| ツール         | `get_weather` / `set_timer` / `start_stopwatch`（7.1〜7.2 参照）。実行は最大 2 ラウンド |
+| ツール         | `get_weather` / `set_timer` / `start_stopwatch`（7.1〜7.2 参照）。実行は最大 2 ラウンド。ほかに OpenAI 側の `web_search`（7.3） |
 
 ### 7.1 get_weather ツール
 
@@ -540,9 +542,25 @@ OpenAI function calling で宣言。天気・気温・降水・風に関する�
 - `duration_seconds` が不正（0 以下・非数値）の場合は `{"error":"invalid_duration"}` を返す。
 - ウォッチ側の実処理（スロット作成・Wakeup 予約・HOME 復帰）は 4.2 / 6 章を参照。
 
-tool 往復メッセージ（assistant の `tool_calls` / role=`tool`）は会話履歴に
+tool 往復（`function_call` / `function_call_output`）は会話履歴に
 永続化せず、履歴には user と最終 assistant 応答のみ保存する
 （MAX_HISTORY トリムでペアが分断されると OpenAI API がエラーになるため）。
+
+### 7.3 web検索（ADR-054）
+
+OpenAI 側で動く `web_search` ツール。アプリは検索先のサイトと直接は通信しない。
+
+| 項目 | 内容 |
+|------|------|
+| 使うとき | モデルが決める。system 指示で、最近のことや変わりやすいこと、調べてと頼まれたときだけに絞り、天気は `get_weather` に任せる |
+| 回数の上限 | 1 つの質問で 3 回（`MAX_WEB_SEARCHES`）。ツールの往復をまたいで数え、残りを `max_tool_calls` で渡す。使い切ったら `web_search` を外す。0 にすると検索しない |
+| 設定 | `search_context_size: low`、`user_location` は国（日本）だけ |
+| 回答の長さ | system 指示で 3 文まで |
+| 出典 | 本文の中のリンクは外し、最後に「出典: example.com, example.org」の行を足す（同じサイトは 1 回、最大 2 つ）。この行は読み上げない |
+| 長い回答 | 出典の行まで入れて 511 バイト（ウォッチの上限）に収まるよう、本文の終わりを「…」で縮める |
+
+- 途中の独り言（`phase: commentary`）は出さない。文のない応答は `error:empty_reply`、`status: failed` は理由をステータス行に出す。
+- ツールの結果を返すときは、応答の output をそのまま送り返す。`web_search_call` だけは外す（`store: false` では断られるため）。
 
 ## 8. API キー管理
 
@@ -626,7 +644,7 @@ UUID 変更後は設定 UI からキーを再入力すること（ADR-012 参照
   この行は画面に出さず、回答ごとに 10 件まで覚えて、表示中の回答の読みを読む。読みは、残った数字・単位をかなにし、句の終わりの は・へ・を を わ・え・お に、
   ー・ん・っ の直後の `'` を 1 拍前にし、よく使う言葉は `accent_dict.js`（Open JTalk の辞書から生成）の印を優先し、
   印のない句の ます・です などの語尾に印を付けてから合成する（ADR-045）。回答の数字は 0〜9 で書かせ、読みでは小数点を「てん」、マイナスを「まいなす」、km/h を「きろ」と書かせる。
-- 読みのない回答は文のまま、awa-tts の読みモデル（G2P）で読む。その前に数字と助数詞をかなにする。
+- 読みのない回答は、出典の行（7.3）を除いて文のまま、awa-tts の読みモデル（G2P）で読む。その前に数字と助数詞をかなにする。
 - 回答（≤500 文字）から Markdown 記号・URL・行頭の箇条書き記号を除き、文末（。！？!?、改行）で
   区切る。文末の記号は残す（awa-tts は 。で下がり、？で上がる）。40 文字を超える文は読点・空白で切る。
 - PKJS は読み上げの依頼を受けた 1 回の処理で全文を文ごとに合成し（ADR-043）、各文の前に「合成中 i/n」を送る。
