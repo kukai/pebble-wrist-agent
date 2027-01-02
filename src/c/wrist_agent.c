@@ -366,7 +366,7 @@ static bool        s_stt_own;     // 自前の音声認識を使う（PKJS の�
 static char        s_stt_err[96];
 
 // 質問の行き先（ADR-059）。タイマーの満了で画面が替わっても覚えておく
-typedef enum { AskNone, AskHeard, AskWaiting, AskFailed } AskState;  // AskHeard: 聞き取った文を、まだ見せていない
+typedef enum { AskNone, AskHeard, AskWaiting, AskFailed } AskState;  // AskHeard: 聞き取った文を、タイマーを止めたあとに見せる
 static AskState    s_ask;
 static AppTimer   *s_ask_timer;     // 答えを待つ上限（ADR-067）
 static int32_t     s_ask_prev;      // どの番号の続きとして話しているか。0 なら新しい話（ADR-061）
@@ -644,6 +644,7 @@ static void handle_timer_fired(int idx) {
   stop_alarm_vibration();  // 続けて鳴ったとき、前の繰り返しを残さない
   start_alarm_vibration();
   if (s_current_screen != SCREEN_ALARM) s_alarm_from_home = !screen_is_flow(s_current_screen);
+  if (s_current_screen == SCREEN_HEARD) s_ask = AskHeard;  // 止めたら、聞き取った文をもう一度見せる（ADR-071）
   show_screen(SCREEN_ALARM);
 }
 
@@ -3055,7 +3056,7 @@ static void show_screen(Screen screen) {
   speak_stop();  // 画面が変わったら読み上げを止める（ADR-036）
   if (screen != SCREEN_LISTEN && screen != SCREEN_TRANSCRIBE) listen_cancel();  // 聞き取り中も同じ（ADR-051）
   if (screen != SCREEN_CLEAR) clear_timer_cancel();
-  heard_cancel();  // 聞き取りの確認中に別の画面（タイマー満了など）へ移ったら、送らない（ADR-047）
+  heard_cancel();  // 聞き取りの確認中に別の画面（タイマー満了など）へ移ったら、自動では送らない（ADR-047）
   s_current_screen = screen;
   hide_all_screens();
 
