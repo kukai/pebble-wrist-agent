@@ -39,8 +39,8 @@ OpenAI's `gpt-transcribe`, which uses the same API key (billed by audio length),
 recognize, one per line. This needs SDK 4.44 and watch firmware 4.44.3 or later.
 
 If you assign the app to a hold of the DOWN button in the watch's Quick Launch settings, it starts listening as
-soon as it opens. Opened any other way, it starts on your conversation: SELECT
-talks and continues the exchange on screen (from "新しい話" at the bottom it starts a new one), UP goes back to earlier answers, and DOWN past the last one opens the list of functions (weather, up to 3 timers,
+soon as it opens. Opened any other way, it starts at "新しい話", without your earlier answers: SELECT
+starts a new conversation, or continues the exchange on screen. UP goes back to earlier answers, and DOWN past "新しい話" opens the list of functions (weather, up to 3 timers,
 stopwatch, settings). Hold SELECT to hear the answer on screen; SELECT or BACK stops it.
 
 To open other watch apps from that list, tick them in the settings (up to five). The list shows the apps
