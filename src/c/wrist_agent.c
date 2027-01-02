@@ -193,6 +193,7 @@ static const char *settings_row_subtitle(void);
 static const char *new_timer_row_subtitle(void);
 static const char *slot_subtitle(int idx);
 static const char *stopwatch_row_subtitle(void);
+static int stopwatch_slot(void);
 static const char *no_subtitle(void);
 
 static GBitmap *s_icon_weather;
@@ -270,6 +271,8 @@ static Layer       *s_flow_layer;
 #define COLOR_LIVE  GColorOrange  // 色はこれだけ。聞き取り・読み上げ・残り時間など、動いているものに使う
 static Layer       *s_head_layer;
 static Layer       *s_strip_layer;
+static const char  *s_head_tag = "";  // 左上の札
+static int          s_head_num;       // 札の右の番号。0 なら出さない
 static struct {
   char        state[64];
   const char *key;   // ボタンの名前。NULL なら右下を出さない
@@ -280,16 +283,13 @@ static struct {
 
 // Home。隠したレイヤーにもタッチは当たる。メニューは流れや設定の一覧と重なる位置なので、
 // 出していない間は隠すのでなく画面から外す（設定の一覧も同じ）
-static TextLayer   *s_home_title_layer;
 static MenuLayer   *s_home_menu_layer;
-static TextLayer   *s_home_status_layer;
+static char         s_home_note[64];  // 下の帯に出す知らせ。空なら操作の案内
 static uint8_t      s_home_selected;  // 最後に選んだ項目。その画面から戻ったときに選び直す
 
 // スクロールできる文の画面（Lap 一覧）
-static TextLayer   *s_answer_title_layer;
 static ScrollLayer *s_answer_scroll_layer;
 static TextLayer   *s_answer_text_layer;
-static TextLayer   *s_answer_hint_layer;
 
 // Heard (聞き取った文の確認。文字は流れに描き、残り時間だけ専用のバー)
 static Layer       *s_heard_bar_layer;
@@ -297,21 +297,17 @@ static Animation   *s_heard_anim;       // NULL = 待っていない
 static int          s_heard_left;       // 残り時間の割合 (0..ANIMATION_NORMALIZED_MAX)
 
 // Slot view (タイマー/ストップウォッチ共通の操作ビュー)
-static TextLayer   *s_slot_title_layer;
 static TextLayer   *s_slot_time_layer;
 static TextLayer   *s_slot_sub_layer;
-static TextLayer   *s_slot_hint_layer;
 static int          s_open_slot = -1;  // SCREEN_SLOT が表示中のスロット番号
 
-// Settings list (題と下部ヒントは Slot view のものを使い回す)
+// Settings list
 static MenuLayer   *s_settings_menu_layer;
 
 // Timer set picker (分秒ピッカー)
-static TextLayer   *s_tset_title_layer;
 static TextLayer   *s_tset_min_layer;
 static TextLayer   *s_tset_colon_layer;
 static TextLayer   *s_tset_sec_layer;
-static TextLayer   *s_tset_hint_layer;
 // 新規作成・既存タイマーの「時間設定」いずれも、この初期値から始める。
 // 既存タイマーの現在の長さをプリフィルしない（「リセット」という言葉から
 // 期待される「まっさらな初期状態に戻る」という直感に合わせるため。ADR-031）。
@@ -322,9 +318,7 @@ static int          s_ts_seconds = TSET_DEFAULT_SECONDS;
 static int          s_ts_field   = 0;  // 0 = 分選択中, 1 = 秒選択中
 
 // Alarm (タイマー満了。ユーザーが止めるまでバイブを繰り返す)
-static TextLayer   *s_alarm_title_layer;
 static TextLayer   *s_alarm_msg_layer;
-static TextLayer   *s_alarm_hint_layer;
 static AppTimer     *s_alarm_timer;
 static char          s_alarm_label[(SLOT_LABEL_SIZE + 2) * TIMER_MAX];  // 鳴っているタイマーの名前。続けて終わったら並べる
 static bool          s_alarm_from_home;  // 機能の一覧か、その先の画面を見ているときに鳴った
@@ -420,6 +414,10 @@ static void refresh_alarm_screen(void);
 static void refresh_home_menu(void);
 static void home_open(void);
 static void set_home_status(const char *text);
+static void head_set(const char *tag, int num);
+static void strip_set(const char *state, const char *key, const char *act);
+static void strip_set_live(const char *state, const char *key, const char *act);
+static void strip_set_note(const char *note, const char *key, const char *act);
 static int handle_timer_set(int32_t seconds, const char *label);
 static int handle_stopwatch_start(const char *label);
 static void clear_history(void);
@@ -905,13 +903,11 @@ static void push_history(const char *q, const char *a, int32_t turn, int32_t pre
 // ---------------------------------------------------------------------------
 // スクロールできる文の画面 (Lap 一覧)
 // ---------------------------------------------------------------------------
-// タイトル+スクロール本文+下部ヒントのレイヤーを使い回し、中身だけ差し替える。
-static void set_answer_style_content(const char *title, const char *body, const char *hint) {
-  text_layer_set_text(s_answer_title_layer, title);
+// 本文のレイヤーを使い回し、中身だけ差し替える。
+static void set_answer_style_content(const char *body) {
   strncpy(s_answer_display, body, sizeof(s_answer_display) - 1);
   s_answer_display[sizeof(s_answer_display) - 1] = '\0';
   text_layer_set_text(s_answer_text_layer, s_answer_display);
-  text_layer_set_text(s_answer_hint_layer, hint);
 
   // 本文の高さは、いったん十分高くしてから測る。今の高さのまま測ると、前の短い本文の高さで
   // 切られてしまい、長い本文の最後までスクロールできなかった。テキストは y=4 から始まるので、
@@ -1341,26 +1337,26 @@ static void flow_draw(Layer *layer, GContext *ctx) {
   }
 }
 
+static void head_set(const char *tag, int num) {
+  s_head_tag = tag;
+  s_head_num = num;
+  layer_mark_dirty(s_head_layer);
+}
+
 // 上の帯。流れに重ねて描くので、地も塗る
 static void head_draw(Layer *layer, GContext *ctx) {
   GRect b = layer_get_bounds(layer);
   graphics_context_set_fill_color(ctx, GColorWhite);
   graphics_fill_rect(ctx, b, 0, GCornerNone);
 
-  const char *tag = "Wrist Agent";
   char num[12] = "";
-  if (screen_is_asking(s_current_screen)) {
-    tag = s_ask_prev ? "\xe7\xb6\x9a\xe3\x81\x8d" : "\xe6\x96\xb0\xe3\x81\x97\xe3\x81\x84\xe8\xa9\xb1";  // UTF-8: "続き" / "新しい話"
-  } else if (s_hist_view < s_hist_len) {
-    tag = "\xe4\xbc\x9a\xe8\xa9\xb1";  // UTF-8: "会話"
-    snprintf(num, sizeof(num), "%d", s_hist_view + 1);
-  }
-  int16_t tag_w = flow_text_size(tag, FONT_KEY_GOTHIC_18, b.size.w).w + 10;
+  if (s_head_num) snprintf(num, sizeof(num), "%d", s_head_num);
+  int16_t tag_w = flow_text_size(s_head_tag, FONT_KEY_GOTHIC_18, b.size.w).w + 10;
   graphics_context_set_fill_color(ctx, GColorBlack);
   graphics_fill_rect(ctx, GRect(0, 0, tag_w, HEAD_H), 0, GCornerNone);
   graphics_fill_rect(ctx, GRect(0, HEAD_H - 2, b.size.w, 2), 0, GCornerNone);
   graphics_context_set_text_color(ctx, GColorWhite);
-  graphics_draw_text(ctx, tag, fonts_get_system_font(FONT_KEY_GOTHIC_18), GRect(5, 0, tag_w, HEAD_H),
+  graphics_draw_text(ctx, s_head_tag, fonts_get_system_font(FONT_KEY_GOTHIC_18), GRect(5, 0, tag_w, HEAD_H),
                      GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
 
   char now[8];
@@ -1436,7 +1432,12 @@ static void strip_set_note(const char *note, const char *key, const char *act) {
 static void refresh_flow(void) {
   flow_ask_refresh();
   layer_mark_dirty(s_flow_layer);
-  layer_mark_dirty(s_head_layer);
+  if (screen_is_asking(s_current_screen)) {
+    head_set(s_ask_prev ? "\xe7\xb6\x9a\xe3\x81\x8d" : "\xe6\x96\xb0\xe3\x81\x97\xe3\x81\x84\xe8\xa9\xb1", 0);  // UTF-8: "続き" / "新しい話"
+  } else if (s_current_screen == SCREEN_FLOW) {
+    bool old = s_hist_view < s_hist_len;
+    head_set(old ? "\xe4\xbc\x9a\xe8\xa9\xb1" : "Wrist Agent", old ? s_hist_view + 1 : 0);  // UTF-8: "会話"
+  }
   refresh_flow_strip();
 }
 
@@ -1527,11 +1528,15 @@ static void flow_click_config(void *ctx) {
 // ---------------------------------------------------------------------------
 // 機能の一覧 (SCREEN_HOME、MenuLayer)
 // ---------------------------------------------------------------------------
-// 空なら、操作の案内に戻す
+static void refresh_home_strip(void) {
+  if (s_current_screen != SCREEN_HOME) return;
+  strip_set_note(s_home_note, "SEL", "\xe9\x96\x8b\xe3\x81\x8f");  // UTF-8: "開く"
+}
+
+// 空なら、操作の案内に戻す。ほかの画面にいるときは、一覧に戻ったときに出す
 static void set_home_status(const char *text) {
-  if (!s_home_status_layer) return;
-  text_layer_set_text(s_home_status_layer, text[0] ? text : "SEL:\xe9\x96\x8b\xe3\x81\x8f BACK:\xe6\x88\xbb\xe3\x82\x8b");
-  // UTF-8: "SEL:開く BACK:戻る"
+  copy_utf8(s_home_note, text, sizeof(s_home_note));
+  refresh_home_strip();
 }
 
 static void refresh_home_menu(void) {
@@ -1589,6 +1594,14 @@ static uint16_t home_items(uint8_t *out) {
   return count;
 }
 
+// 使っているストップウォッチ。なければ -1
+static int stopwatch_slot(void) {
+  for (int i = 0; i < SLOT_COUNT; i++) {
+    if (s_slots[i].kind == SLOT_STOPWATCH) return i;
+  }
+  return -1;
+}
+
 static uint16_t home_row_count(void) {
   return home_items(NULL);
 }
@@ -1632,25 +1645,72 @@ static uint16_t menu_get_num_rows(MenuLayer *menu, uint16_t section, void *ctx) 
   return home_row_count();
 }
 
+// 一覧の 1 行（機能と設定で共通）。value は右に出す時間。sub と value は NULL でもよい
+#define ROW_H 44
+static void row_draw(GContext *ctx, const Layer *cell_layer, const char *title, const char *sub, const char *value) {
+  GRect b = layer_get_bounds(cell_layer);
+  bool on = menu_cell_layer_is_highlighted(cell_layer);
+  GColor ink = on ? GColorWhite : GColorBlack;
+  int16_t right = b.size.w - 6;
+  graphics_context_set_text_color(ctx, ink);
+  if (value) {
+    int16_t w = flow_text_size(value, FONT_KEY_LECO_26_BOLD_NUMBERS_AM_PM, b.size.w).w;
+    right -= w;
+    graphics_draw_text(ctx, value, fonts_get_system_font(FONT_KEY_LECO_26_BOLD_NUMBERS_AM_PM), GRect(right, 5, w + 6, 34),
+                       GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
+    right -= 4;
+  }
+  graphics_draw_text(ctx, title, fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD), GRect(6, sub ? -4 : 6, right - 6, 30),
+                     GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
+  if (sub) {
+    graphics_context_set_text_color(ctx, on ? GColorWhite : GColorDarkGray);
+    graphics_draw_text(ctx, sub, fonts_get_system_font(FONT_KEY_GOTHIC_18), GRect(6, 21, right - 6, 22),
+                       GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
+  }
+  if (on) return;
+  graphics_context_set_fill_color(ctx, GColorLightGray);
+  graphics_fill_rect(ctx, GRect(0, b.size.h - 1, b.size.w, 1), 0, GCornerNone);
+}
+
+static int16_t menu_get_row_height(MenuLayer *menu, MenuIndex *index, void *ctx) {
+  return ROW_H;
+}
+
+// セットしたタイマー/SW の行。時間は右に大きく出す
+static void slot_row_draw(GContext *ctx, const Layer *cell_layer, const char *title, int idx) {
+  char value[12];
+  format_hms(value, sizeof(value), slot_display_seconds(&s_slots[idx]));
+  row_draw(ctx, cell_layer, title, slot_subtitle(idx), value);
+}
+
 static void menu_draw_row(GContext *ctx, const Layer *cell_layer,
                           MenuIndex *index, void *data) {
   uint8_t item = home_item(index->row);
   const HomeApp *app = home_app(item);
   if (app) {
-    menu_cell_basic_draw(ctx, cell_layer, app->name,
-                         "\xe3\x82\xa2\xe3\x83\x97\xe3\x83\xaa\xe3\x82\x92\xe9\x96\x8b\xe3\x81\x8f", NULL);
-    // UTF-8: "アプリを開く"
+    row_draw(ctx, cell_layer, app->name, "\xe3\x82\xa2\xe3\x83\x97\xe3\x83\xaa\xe3\x82\x92\xe9\x96\x8b\xe3\x81\x8f", NULL);  // UTF-8: "アプリを開く"
     return;
   }
   int slot = home_slot(item);
   if (slot >= 0) {
-    menu_cell_basic_draw(ctx, cell_layer, s_home_rows[HOME_ITEM_TIMER].title, slot_subtitle(slot), NULL);
+    slot_row_draw(ctx, cell_layer, s_home_rows[HOME_ITEM_TIMER].title, slot);
     return;
   }
   if (item >= ARRAY_LENGTH(s_home_rows)) return;
+  slot = item == HOME_ITEM_STOPWATCH ? stopwatch_slot() : -1;
+  if (slot >= 0) {
+    slot_row_draw(ctx, cell_layer, "\xe8\xa8\x88\xe6\xb8\xac", slot);  // UTF-8: "計測"。「ストップウォッチ」は時間と並ばない
+    return;
+  }
   const MenuRow *row = &s_home_rows[item];
-  GBitmap *icon = row->icon ? *row->icon : NULL;
-  menu_cell_basic_draw(ctx, cell_layer, row->title, row->subtitle(), icon);
+  row_draw(ctx, cell_layer, row->title, row->subtitle(), NULL);
+  if (row->icon && *row->icon) {
+    GRect b = layer_get_bounds(cell_layer);
+    GRect icon = gbitmap_get_bounds(*row->icon);
+    graphics_context_set_compositing_mode(ctx, GCompOpSet);
+    graphics_draw_bitmap_in_rect(ctx, *row->icon, GRect(b.size.w - 6 - icon.size.w, (b.size.h - icon.size.h) / 2,
+                                                        icon.size.w, icon.size.h));
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1665,30 +1725,19 @@ static const char *settings_row_subtitle(void) {
   return buf;
 }
 
-// セットしたタイマー/SW の、名前と時間
+// セットしたタイマー/SW の、名前（SW で名前がなければ最後の Lap）と、停止中の印。どれもなければ NULL
 static const char *slot_subtitle(int idx) {
-  static char buf[48];
-  Slot *s = &s_slots[idx];
-  char tbuf[12];
-  format_hms(tbuf, sizeof(tbuf), slot_display_seconds(s));
-  const char *paused = "(\xe5\x81\x9c\xe6\xad\xa2)";  // UTF-8: "(停止)"
-  char state[32];
-  if (s->kind == SLOT_STOPWATCH && s->last_lap > 0) {
-    char lbuf[12];
-    format_hms(lbuf, sizeof(lbuf), s->last_lap);
-    snprintf(state, sizeof(state), "%s%s%s Lap %s",
-             tbuf, s->running ? "" : " ", s->running ? "" : paused, lbuf);
-  } else if (s->running) {
-    snprintf(state, sizeof(state), "%s", tbuf);
-  } else {
-    snprintf(state, sizeof(state), "%s %s", tbuf, paused);
+  static char buf[64];
+  const Slot *s = &s_slots[idx];
+  const char *paused = s->running ? "" : "(\xe5\x81\x9c\xe6\xad\xa2)";  // UTF-8: "(停止)"
+  char lap[20] = "";
+  if (s->kind == SLOT_STOPWATCH && s->last_lap > 0 && !s->label[0]) {
+    char time_text[12];
+    format_hms(time_text, sizeof(time_text), s->last_lap);
+    snprintf(lap, sizeof(lap), "Lap %s", time_text);
   }
-  if (s->label[0]) {
-    snprintf(buf, sizeof(buf), "%s %s", s->label, state);
-  } else {
-    snprintf(buf, sizeof(buf), "%s", state);
-  }
-  return buf;
+  snprintf(buf, sizeof(buf), "%s%s%s", s->label, lap, paused);
+  return buf[0] ? buf : NULL;
 }
 
 // セットしたタイマーには自分の行があるので、この行はいつも新しいタイマー
@@ -1698,9 +1747,6 @@ static const char *new_timer_row_subtitle(void) {
 }
 
 static const char *stopwatch_row_subtitle(void) {
-  for (int i = 0; i < SLOT_COUNT; i++) {
-    if (s_slots[i].kind == SLOT_STOPWATCH) return slot_subtitle(i);
-  }
   return "\xe6\x9c\xaa\xe8\xa8\xad\xe5\xae\x9a";  // UTF-8: "未設定"
 }
 
@@ -1773,10 +1819,7 @@ static void refresh_slot_screen(void) {
   if (s->kind == SLOT_EMPTY) return;
 
   bool is_timer = (s->kind == SLOT_TIMER);
-  text_layer_set_text(s_slot_title_layer,
-    is_timer ? "\xe3\x82\xbf\xe3\x82\xa4\xe3\x83\x9e\xe3\x83\xbc"           // "タイマー"
-             : "\xe3\x82\xb9\xe3\x83\x88\xe3\x83\x83\xe3\x83\x97\xe3\x82"
-               "\xa6\xe3\x82\xa9\xe3\x83\x83\xe3\x83\x81");                // "ストップウォッチ"
+  head_set(is_timer ? "\xe3\x82\xbf\xe3\x82\xa4\xe3\x83\x9e\xe3\x83\xbc" : "\xe8\xa8\x88\xe6\xb8\xac", 0);  // UTF-8: "タイマー" / "計測"
 
   static char time_buf[16];
   format_hms(time_buf, sizeof(time_buf), slot_display_seconds(s));
@@ -1803,18 +1846,10 @@ static void refresh_slot_screen(void) {
   }
   text_layer_set_text(s_slot_sub_layer, sub_buf);
 
-  // 下部ヒントは 1 行に収まる長さにする（ADR-048）。長押しと DOWN は止まっている間も効く
-  const char *hint;
-  if (!s->running) {
-    hint = is_timer
-      ? "SEL:\xe5\x86\x8d\xe9\x96\x8b \xe9\x95\xb7:\xe3\x83\xaa\xe3\x82\xbb\xe3\x83\x83\xe3\x83\x88"   // "SEL:再開 長:リセット"
-      : "SEL:\xe9\x96\x8b\xe5\xa7\x8b \xe9\x95\xb7:\xe3\x83\xaa\xe3\x82\xbb\xe3\x83\x83\xe3\x83\x88";  // "SEL:開始 長:リセット"
-  } else {
-    hint = is_timer
-      ? "SEL:\xe5\x81\x9c\xe6\xad\xa2 \xe9\x95\xb7:\xe3\x83\xaa\xe3\x82\xbb\xe3\x83\x83\xe3\x83\x88"   // "SEL:停止 長:リセット"
-      : "SEL:\xe5\x81\x9c\xe6\xad\xa2 UP:Lap DN:\xe4\xb8\x80\xe8\xa6\xa7";  // "SEL:停止 UP:Lap DN:一覧"
-  }
-  text_layer_set_text(s_slot_hint_layer, hint);
+  // 長押しは動いている間も効くが、SW では Lap のほうを案内する
+  const char *more = is_timer || !s->running ? "\xe9\x95\xb7: \xe3\x83\xaa\xe3\x82\xbb\xe3\x83\x83\xe3\x83\x88" : "UP Lap DN \xe4\xb8\x80\xe8\xa6\xa7";  // UTF-8: "長: リセット" / "UP Lap DN 一覧"
+  strip_set(more, "SEL", s->running ? "\xe5\x81\x9c\xe6\xad\xa2" : is_timer ? "\xe5\x86\x8d\xe9\x96\x8b" : "\xe9\x96\x8b\xe5\xa7\x8b");  // UTF-8: "停止" / "再開" / "開始"
+  s_strip.dot = s->running;
 }
 
 static void slot_select_click(ClickRecognizerRef r, void *ctx) {
@@ -1892,7 +1927,9 @@ static void refresh_laps_screen(void) {
       if (len >= sizeof(body)) break;
     }
   }
-  set_answer_style_content("Lap", body, "BACK: \xe6\x88\xbb\xe3\x82\x8b");  // UTF-8: "BACK: 戻る"
+  set_answer_style_content(body);
+  head_set("Lap", 0);
+  strip_set("UP/DN \xe9\x80\x81\xe3\x82\x8b", "BACK", "\xe6\x88\xbb\xe3\x82\x8b");  // UTF-8: "送る" / "戻る"
 }
 
 // ---------------------------------------------------------------------------
@@ -1912,10 +1949,9 @@ static void refresh_timer_set_screen(void) {
   text_layer_set_background_color(s_tset_sec_layer, min_selected ? GColorWhite : GColorBlack);
   text_layer_set_text_color(s_tset_sec_layer, min_selected ? GColorBlack : GColorWhite);
 
-  // ヒントは編集中フィールドで SEL の行き先が変わるので都度更新する
-  text_layer_set_text(s_tset_hint_layer, min_selected
-    ? "UP/DN:\xe5\xa2\x97\xe6\xb8\x9b SEL:\xe7\xa7\x92\xe3\x81\xb8"    // "UP/DN:増減 SEL:秒へ"
-    : "UP/DN:\xe5\xa2\x97\xe6\xb8\x9b SEL:\xe7\xa2\xba\xe8\xaa\x8d\xe3\x81\xb8");  // "UP/DN:増減 SEL:確認へ"
+  // SEL の行き先は、選んでいる欄で変わる
+  head_set("\xe3\x82\xbf\xe3\x82\xa4\xe3\x83\x9e\xe3\x83\xbc", 0);  // UTF-8: "タイマー"
+  strip_set("UP/DN \xe5\xa2\x97\xe6\xb8\x9b", "SEL", min_selected ? "\xe7\xa7\x92\xe3\x81\xb8" : "\xe7\xa2\xba\xe8\xaa\x8d\xe3\x81\xb8");  // UTF-8: "増減" / "秒へ" / "確認へ"
 }
 
 // 秒は10秒刻み（0/10/.../50）で選ぶ。
@@ -1988,8 +2024,7 @@ static void tset_click_config(void *ctx) {
 // 問題が再発するため、フル幅の s_slot_* 側を使う）。
 // ---------------------------------------------------------------------------
 static void refresh_timer_confirm_screen(void) {
-  text_layer_set_text(s_slot_title_layer,
-    "\xe7\xa2\xba\xe8\xaa\x8d");  // UTF-8: "確認"
+  head_set("\xe7\xa2\xba\xe8\xaa\x8d", 0);  // UTF-8: "確認"
   static char value_buf[16];
   snprintf(value_buf, sizeof(value_buf), "%02d:%02d", s_ts_minutes, s_ts_seconds);
   text_layer_set_text(s_slot_time_layer, value_buf);
@@ -1997,9 +2032,7 @@ static void refresh_timer_confirm_screen(void) {
     "\xe3\x81\x93\xe3\x81\xae\xe6\x99\x82\xe9\x96\x93\xe3\x81\xa7\xe9\x96\x8b"
     "\xe5\xa7\x8b\xe3\x81\x97\xe3\x81\xbe\xe3\x81\x99\xe3\x81\x8b\xef\xbc\x9f");
     // UTF-8: "この時間で開始しますか？"
-  text_layer_set_text(s_slot_hint_layer,
-    "SEL:\xe9\x96\x8b\xe5\xa7\x8b BACK:\xe3\x82\x84\xe3\x82\x8a\xe7\x9b\xb4\xe3\x81\x99");
-    // UTF-8: "SEL:開始 BACK:やり直す"
+  strip_set("BACK \xe7\x9b\xb4\xe3\x81\x99", "SEL", "\xe9\x96\x8b\xe5\xa7\x8b");  // UTF-8: "直す" / "開始"
 }
 
 // リセット（slot_select_long_click）が既存タイマーを削除してからこの
@@ -2032,6 +2065,8 @@ static void tconfirm_click_config(void *ctx) {
 // SCREEN_ALARM (タイマー満了。止めるまでバイブを繰り返す)
 // ---------------------------------------------------------------------------
 static void refresh_alarm_screen(void) {
+  head_set("\xe3\x82\xbf\xe3\x82\xa4\xe3\x83\x9e\xe3\x83\xbc\xe7\xb5\x82\xe4\xba\x86", 0);  // UTF-8: "タイマー終了"
+  strip_set_live("\xe6\x99\x82\xe9\x96\x93\xe3\x81\xa7\xe3\x81\x99", "SEL", "\xe6\xad\xa2\xe3\x82\x81\xe3\x82\x8b");  // UTF-8: "時間です" / "止める"。ほかのボタンでも止まる
   text_layer_set_text(s_alarm_msg_layer,
     s_alarm_label[0] ? s_alarm_label
                       : "\xe3\x82\xbf\xe3\x82\xa4\xe3\x83\x9e\xe3\x83\xbc\xe7\xb5\x82\xe4\xba\x86");
@@ -2283,9 +2318,9 @@ static void tick_handler(struct tm *tick_time, TimeUnits units_changed) {
       if (s_slots[i].kind != SLOT_EMPTY && s_slots[i].running && flow_shows_slot(&s_slots[i])) card = true;
     }
     if (card) layer_mark_dirty(s_flow_layer);
-    if (units_changed & MINUTE_UNIT) layer_mark_dirty(s_head_layer);  // 右上の時刻
     refresh_flow_strip();
   }
+  if (units_changed & MINUTE_UNIT) layer_mark_dirty(s_head_layer);  // 右上の時刻
 }
 
 // 流れの画面は、タイマー/SW が動いているときだけ毎秒にする。ほかは時刻のために毎分でよい。
@@ -2296,10 +2331,8 @@ static void update_tick(void) {
   } else if (screen_is_flow(s_current_screen)) {
     bool running = slot_kind_running(SLOT_TIMER) || slot_kind_running(SLOT_STOPWATCH);
     tick_timer_service_subscribe(running ? SECOND_UNIT : MINUTE_UNIT, tick_handler);
-  } else if (slot_kind_running(SLOT_TIMER)) {
-    tick_timer_service_subscribe(SECOND_UNIT, tick_handler);
   } else {
-    tick_timer_service_unsubscribe();
+    tick_timer_service_subscribe(slot_kind_running(SLOT_TIMER) ? SECOND_UNIT : MINUTE_UNIT, tick_handler);
   }
 }
 
@@ -2308,28 +2341,16 @@ static void update_tick(void) {
 // ---------------------------------------------------------------------------
 static void hide_all_screens(void) {
   layer_set_hidden(s_flow_layer, true);
-  layer_set_hidden(s_head_layer, true);
-  layer_set_hidden(s_strip_layer, true);
-  layer_set_hidden(text_layer_get_layer(s_home_title_layer), true);
   layer_remove_from_parent(menu_layer_get_layer(s_home_menu_layer));
-  layer_set_hidden(text_layer_get_layer(s_home_status_layer), true);
-  layer_set_hidden(text_layer_get_layer(s_answer_title_layer), true);
   layer_set_hidden(scroll_layer_get_layer(s_answer_scroll_layer), true);
-  layer_set_hidden(text_layer_get_layer(s_answer_hint_layer), true);
   layer_set_hidden(s_heard_bar_layer, true);
-  layer_set_hidden(text_layer_get_layer(s_slot_title_layer), true);
   layer_set_hidden(text_layer_get_layer(s_slot_time_layer), true);
   layer_set_hidden(text_layer_get_layer(s_slot_sub_layer), true);
-  layer_set_hidden(text_layer_get_layer(s_slot_hint_layer), true);
   layer_remove_from_parent(menu_layer_get_layer(s_settings_menu_layer));
-  layer_set_hidden(text_layer_get_layer(s_tset_title_layer), true);
   layer_set_hidden(text_layer_get_layer(s_tset_min_layer), true);
   layer_set_hidden(text_layer_get_layer(s_tset_colon_layer), true);
   layer_set_hidden(text_layer_get_layer(s_tset_sec_layer), true);
-  layer_set_hidden(text_layer_get_layer(s_tset_hint_layer), true);
-  layer_set_hidden(text_layer_get_layer(s_alarm_title_layer), true);
   layer_set_hidden(text_layer_get_layer(s_alarm_msg_layer), true);
-  layer_set_hidden(text_layer_get_layer(s_alarm_hint_layer), true);
 }
 
 // ---------------------------------------------------------------------------
@@ -2418,15 +2439,12 @@ static void refresh_setting_screen(void) {
   } else {
     snprintf(val, sizeof(val), "%d", (int)s_volume);
   }
-  text_layer_set_text(s_slot_title_layer, s_settings_speed
-    ? "\xe8\xa9\xb1\xe3\x81\x99\xe9\x80\x9f\xe3\x81\x95"   // UTF-8: "話す速さ"
-    : "\xe9\x9f\xb3\xe9\x87\x8f");  // UTF-8: "音量"
+  head_set(s_settings_speed ? "\xe8\xa9\xb1\xe3\x81\x99\xe9\x80\x9f\xe3\x81\x95" : "\xe9\x9f\xb3\xe9\x87\x8f", 0);  // UTF-8: "話す速さ" / "音量"
   text_layer_set_text(s_slot_time_layer, val);
   text_layer_set_text(s_slot_sub_layer, s_settings_speed
     ? "\xe8\xaa\xad\xe3\x81\xbf\xe4\xb8\x8a\xe3\x81\x92\xe3\x81\xae\xe9\x80\x9f\xe3\x81\x95"   // UTF-8: "読み上げの速さ"
     : "\xe8\xaa\xad\xe3\x81\xbf\xe4\xb8\x8a\xe3\x81\x92\xe3\x81\xae\xe9\x9f\xb3\xe9\x87\x8f");  // UTF-8: "読み上げの音量"
-  text_layer_set_text(s_slot_hint_layer, "UP/DN:\xe5\xa4\x89\xe6\x9b\xb4 SEL:\xe8\xa9\xa6\xe3\x81\x99");
-  // UTF-8: "UP/DN:変更 SEL:試す"
+  strip_set("UP/DN \xe5\xa4\x89\xe6\x9b\xb4", "SEL", "\xe8\xa9\xa6\xe3\x81\x99");  // UTF-8: "変更" / "試す"
 }
 
 static void setting_open_volume(void) {
@@ -2505,7 +2523,7 @@ static void clear_click_config(void *ctx) {
 static void refresh_clear_screen(void) {
   static char count[8];
   snprintf(count, sizeof(count), "%d", s_hist_len);
-  text_layer_set_text(s_slot_title_layer, "\xe7\xa2\xba\xe8\xaa\x8d");  // UTF-8: "確認"
+  head_set("\xe7\xa2\xba\xe8\xaa\x8d", 0);  // UTF-8: "確認"
   text_layer_set_text(s_slot_time_layer, count);
   switch (s_clear) {
     case ClearAsk:
@@ -2513,15 +2531,15 @@ static void refresh_clear_screen(void) {
       text_layer_set_text(s_slot_sub_layer, s_hist_len > 0
         ? "\xe4\xbb\xb6\xe3\x81\xae\xe4\xbc\x9a\xe8\xa9\xb1\xe3\x82\x92\xe6\xb6\x88\xe3\x81\x97\xe3\x81\xbe\xe3\x81\x99\xe3\x81\x8b\xef\xbc\x9f"   // UTF-8: "件の会話を消しますか？"
         : "\xe3\x82\xb9\xe3\x83\x9e\xe3\x83\x9b\xe3\x81\xae\xe5\x88\x86\xe3\x82\x82\xe6\xb6\x88\xe3\x81\x97\xe3\x81\xbe\xe3\x81\x99\xe3\x81\x8b");  // UTF-8: "スマホの分も消しますか"
-      text_layer_set_text(s_slot_hint_layer, "SEL:\xe6\xb6\x88\xe3\x81\x99 BACK:\xe3\x82\x84\xe3\x82\x81\xe3\x82\x8b");  // UTF-8: "SEL:消す BACK:やめる"
+      strip_set("BACK \xe3\x82\x84\xe3\x82\x81\xe3\x82\x8b", "SEL", "\xe6\xb6\x88\xe3\x81\x99");  // UTF-8: "やめる" / "消す"
       break;
     case ClearWaiting:
       text_layer_set_text(s_slot_sub_layer, "\xe6\xb6\x88\xe3\x81\x97\xe3\x81\xa6\xe3\x81\x84\xe3\x81\xbe\xe3\x81\x99...");  // UTF-8: "消しています..."
-      text_layer_set_text(s_slot_hint_layer, "");
+      strip_set("", NULL, NULL);
       break;
     case ClearFailed:
       text_layer_set_text(s_slot_sub_layer, "\xe3\x81\xa4\xe3\x81\xaa\xe3\x81\x8c\xe3\x82\x89\xe3\x81\x9a\xe3\x80\x81\xe6\xb6\x88\xe3\x81\x9b\xe3\x81\xbe\xe3\x81\x9b\xe3\x82\x93");  // UTF-8: "つながらず、消せません"
-      text_layer_set_text(s_slot_hint_layer, "SEL:\xe3\x82\x82\xe3\x81\x86\xe4\xb8\x80\xe5\xba\xa6 BACK:\xe6\x88\xbb\xe3\x82\x8b");  // UTF-8: "SEL:もう一度 BACK:戻る"
+      strip_set("BACK \xe6\x88\xbb\xe3\x82\x8b", "SEL", "\xe3\x82\x82\xe3\x81\x86\xe4\xb8\x80\xe5\xba\xa6");  // UTF-8: "戻る" / "もう一度"
       break;
   }
 }
@@ -2556,7 +2574,7 @@ static void settings_draw_row(GContext *ctx, const Layer *cell_layer,
                               MenuIndex *index, void *data) {
   if (index->row >= ARRAY_LENGTH(s_settings_rows)) return;
   const MenuRow *row = &s_settings_rows[index->row];
-  menu_cell_basic_draw(ctx, cell_layer, row->title, row->subtitle(), NULL);
+  row_draw(ctx, cell_layer, row->title, row->subtitle(), NULL);
 }
 
 static void settings_select_callback(MenuLayer *menu, MenuIndex *index, void *ctx) {
@@ -3029,8 +3047,6 @@ static void show_screen(Screen screen) {
   if (screen_is_flow(screen)) {
     refresh_flow();
     layer_set_hidden(s_flow_layer, false);
-    layer_set_hidden(s_head_layer, false);
-    layer_set_hidden(s_strip_layer, false);
   }
 
   switch (screen) {
@@ -3039,9 +3055,9 @@ static void show_screen(Screen screen) {
       break;
 
     case SCREEN_HOME:
-      layer_set_hidden(text_layer_get_layer(s_home_title_layer), false);
+      head_set("\xe6\xa9\x9f\xe8\x83\xbd", 0);  // UTF-8: "機能"
+      refresh_home_strip();
       layer_add_child(window_get_root_layer(s_window), menu_layer_get_layer(s_home_menu_layer));
-      layer_set_hidden(text_layer_get_layer(s_home_status_layer), false);
       menu_layer_reload_data(s_home_menu_layer);
       home_select_item(s_home_selected);  // 流れから来たときは先頭（home_open()）
       window_set_click_config_provider_with_context(
@@ -3072,74 +3088,58 @@ static void show_screen(Screen screen) {
 
     case SCREEN_SLOT:
       refresh_slot_screen();
-      layer_set_hidden(text_layer_get_layer(s_slot_title_layer), false);
       layer_set_hidden(text_layer_get_layer(s_slot_time_layer), false);
       layer_set_hidden(text_layer_get_layer(s_slot_sub_layer), false);
-      layer_set_hidden(text_layer_get_layer(s_slot_hint_layer), false);
       window_set_click_config_provider(s_window, slot_click_config);
       break;
 
     case SCREEN_TIMER_SET:
       refresh_timer_set_screen();
-      layer_set_hidden(text_layer_get_layer(s_tset_title_layer), false);
       layer_set_hidden(text_layer_get_layer(s_tset_min_layer), false);
       layer_set_hidden(text_layer_get_layer(s_tset_colon_layer), false);
       layer_set_hidden(text_layer_get_layer(s_tset_sec_layer), false);
-      layer_set_hidden(text_layer_get_layer(s_tset_hint_layer), false);
       window_set_click_config_provider(s_window, tset_click_config);
       break;
 
     case SCREEN_TIMER_CONFIRM:
       refresh_timer_confirm_screen();
-      layer_set_hidden(text_layer_get_layer(s_slot_title_layer), false);
       layer_set_hidden(text_layer_get_layer(s_slot_time_layer), false);
       layer_set_hidden(text_layer_get_layer(s_slot_sub_layer), false);
-      layer_set_hidden(text_layer_get_layer(s_slot_hint_layer), false);
       window_set_click_config_provider(s_window, tconfirm_click_config);
       break;
 
     case SCREEN_LAPS:
       refresh_laps_screen();
-      layer_set_hidden(text_layer_get_layer(s_answer_title_layer), false);
       layer_set_hidden(scroll_layer_get_layer(s_answer_scroll_layer), false);
-      layer_set_hidden(text_layer_get_layer(s_answer_hint_layer), false);
       window_set_click_config_provider(s_window, laps_click_config);
       break;
 
     case SCREEN_SETTINGS:
-      text_layer_set_text(s_slot_title_layer, "\xe8\xa8\xad\xe5\xae\x9a");  // UTF-8: "設定"
-      text_layer_set_text(s_slot_hint_layer, "SEL:\xe9\x81\xb8\xe3\x81\xb6 BACK:\xe6\x88\xbb\xe3\x82\x8b");  // UTF-8: "SEL:選ぶ BACK:戻る"
+      head_set("\xe8\xa8\xad\xe5\xae\x9a", 0);  // UTF-8: "設定"
+      strip_set("BACK \xe6\x88\xbb\xe3\x82\x8b", "SEL", "\xe9\x81\xb8\xe3\x81\xb6");  // UTF-8: "戻る" / "選ぶ"
       menu_layer_reload_data(s_settings_menu_layer);
-      layer_set_hidden(text_layer_get_layer(s_slot_title_layer), false);
       layer_add_child(window_get_root_layer(s_window), menu_layer_get_layer(s_settings_menu_layer));
-      layer_set_hidden(text_layer_get_layer(s_slot_hint_layer), false);
       window_set_click_config_provider_with_context(
         s_window, settings_click_config, s_settings_menu_layer);
       break;
 
     case SCREEN_SETTING:
       refresh_setting_screen();
-      layer_set_hidden(text_layer_get_layer(s_slot_title_layer), false);
       layer_set_hidden(text_layer_get_layer(s_slot_time_layer), false);
       layer_set_hidden(text_layer_get_layer(s_slot_sub_layer), false);
-      layer_set_hidden(text_layer_get_layer(s_slot_hint_layer), false);
       window_set_click_config_provider(s_window, setting_click_config);
       break;
 
     case SCREEN_CLEAR:
       refresh_clear_screen();
-      layer_set_hidden(text_layer_get_layer(s_slot_title_layer), false);
       layer_set_hidden(text_layer_get_layer(s_slot_time_layer), false);
       layer_set_hidden(text_layer_get_layer(s_slot_sub_layer), false);
-      layer_set_hidden(text_layer_get_layer(s_slot_hint_layer), false);
       window_set_click_config_provider(s_window, clear_click_config);
       break;
 
     case SCREEN_ALARM:
       refresh_alarm_screen();
-      layer_set_hidden(text_layer_get_layer(s_alarm_title_layer), false);
       layer_set_hidden(text_layer_get_layer(s_alarm_msg_layer), false);
-      layer_set_hidden(text_layer_get_layer(s_alarm_hint_layer), false);
       window_set_click_config_provider(s_window, alarm_click_config);
       break;
   }
@@ -3659,33 +3659,11 @@ static void dictation_session_callback(DictationSession *session,
 // ---------------------------------------------------------------------------
 // Window load / unload
 // ---------------------------------------------------------------------------
-static TextLayer *make_title_bar(Layer *root, GRect bounds, const char *title) {
-  TextLayer *tl = text_layer_create(GRect(0, 0, bounds.size.w, 30));
-  text_layer_set_background_color(tl, GColorBlack);
-  text_layer_set_text_color(tl, GColorWhite);
-  text_layer_set_font(tl, fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD));
-  text_layer_set_text_alignment(tl, GTextAlignmentCenter);
-  text_layer_set_text(tl, title);
-  layer_add_child(root, text_layer_get_layer(tl));
-  return tl;
-}
-
-static TextLayer *make_bottom_hint(Layer *root, GRect bounds, const char *text) {
-  TextLayer *tl = text_layer_create(GRect(0, bounds.size.h - 30, bounds.size.w, 30));
-  text_layer_set_background_color(tl, GColorLightGray);
-  // 24px の字は 30px の帯の上下中央にほぼ収まる。幅は 200px なので、全角だけなら 10 字まで（ADR-048）
-  text_layer_set_font(tl, fonts_get_system_font(FONT_KEY_GOTHIC_24));
-  text_layer_set_text_alignment(tl, GTextAlignmentCenter);
-  text_layer_set_text(tl, text);
-  layer_add_child(root, text_layer_get_layer(tl));
-  return tl;
-}
-
 static void window_load(Window *window) {
   Layer *root = window_get_root_layer(window);
   GRect  bounds = layer_get_bounds(root);
-  int    content_top = 30;
-  int    content_bot = bounds.size.h - 30;
+  int    content_top = HEAD_H;
+  int    content_bot = bounds.size.h - STRIP_H;
   int    content_h   = content_bot - content_top;
 
   window_set_background_color(window, GColorWhite);
@@ -3693,38 +3671,34 @@ static void window_load(Window *window) {
   s_icon_weather = gbitmap_create_with_resource(RESOURCE_ID_ICON_WEATHER);
 
   // ── Flow (会話の流れ) ─────────────────────────────────────────────────────
-  int strip_top = bounds.size.h - STRIP_H;
-  s_flow_layer = layer_create(GRect(0, 0, bounds.size.w, strip_top));
+  s_flow_layer = layer_create(GRect(0, 0, bounds.size.w, content_bot));
   layer_set_update_proc(s_flow_layer, flow_draw);
   layer_add_child(root, s_flow_layer);
   s_head_layer = layer_create(GRect(0, 0, bounds.size.w, HEAD_H));
   layer_set_update_proc(s_head_layer, head_draw);
   layer_add_child(root, s_head_layer);
-  s_strip_layer = layer_create(GRect(0, strip_top, bounds.size.w, STRIP_H));
+  s_strip_layer = layer_create(GRect(0, content_bot, bounds.size.w, STRIP_H));
   layer_set_update_proc(s_strip_layer, strip_draw);
   layer_add_child(root, s_strip_layer);
 
   // ── Home (機能の一覧) ─────────────────────────────────────────────────────
-  s_home_title_layer = make_title_bar(root, bounds, "\xe6\xa9\x9f\xe8\x83\xbd");  // UTF-8: "機能"
-
   s_home_menu_layer = menu_layer_create(GRect(0, content_top, bounds.size.w, content_h));
   menu_layer_set_callbacks(s_home_menu_layer, NULL, (MenuLayerCallbacks) {
     .get_num_sections  = menu_get_num_sections,
     .get_num_rows      = menu_get_num_rows,
+    .get_cell_height   = menu_get_row_height,
     .draw_row          = menu_draw_row,
     .select_click      = menu_select_callback,
   });
+
+  menu_layer_set_highlight_colors(s_home_menu_layer, GColorBlack, GColorWhite);
 
   // MenuLayer 自身の Click Config Provider を一度だけ取得し、以後は
   // home_click_config_provider でラップして使う（BACK ハンドラを補強するため）。
   menu_layer_set_click_config_onto_window(s_home_menu_layer, s_window);
   s_home_menu_ccp = window_get_click_config_provider(s_window);
 
-  s_home_status_layer = make_bottom_hint(root, bounds, "");
-
   // ── スクロールできる文の画面 ─────────────────────────────────────────────
-  s_answer_title_layer = make_title_bar(root, bounds, "");
-
   GRect answer_scroll_frame = GRect(0, content_top, bounds.size.w, content_h);
   s_answer_scroll_layer = scroll_layer_create(answer_scroll_frame);
   scroll_layer_set_shadow_hidden(s_answer_scroll_layer, true);
@@ -3736,18 +3710,14 @@ static void window_load(Window *window) {
   scroll_layer_add_child(s_answer_scroll_layer, text_layer_get_layer(s_answer_text_layer));
   layer_add_child(root, scroll_layer_get_layer(s_answer_scroll_layer));
 
-  s_answer_hint_layer = make_bottom_hint(root, bounds, "");
-
-  // 聞き取りの確認中だけ出す残り時間のバー（下部ヒントのすぐ上）
+  // 聞き取りの確認中だけ出す残り時間のバー（下の帯のすぐ上）
   s_heard_bar_layer = layer_create(
-    GRect(0, strip_top - HEARD_BAR_HEIGHT, bounds.size.w, HEARD_BAR_HEIGHT));
+    GRect(0, content_bot - HEARD_BAR_HEIGHT, bounds.size.w, HEARD_BAR_HEIGHT));
   layer_set_update_proc(s_heard_bar_layer, heard_bar_draw);
   layer_add_child(root, s_heard_bar_layer);
 
   // ── Slot view (タイマー/ストップウォッチ) ───────────────────────────────
   // 時間表示+サブテキストのブロックをコンテンツ領域内で上下中央に配置する。
-  s_slot_title_layer = make_title_bar(root, bounds, "");
-
   const int slot_time_h  = 50;
   const int slot_sub_h   = 30;
   const int slot_gap     = 4;
@@ -3755,7 +3725,7 @@ static void window_load(Window *window) {
   int slot_block_y = content_top + (content_h - slot_block_h) / 2;
 
   s_slot_time_layer = text_layer_create(GRect(0, slot_block_y, bounds.size.w, slot_time_h));
-  text_layer_set_font(s_slot_time_layer, fonts_get_system_font(FONT_KEY_BITHAM_42_BOLD));
+  text_layer_set_font(s_slot_time_layer, fonts_get_system_font(FONT_KEY_LECO_42_NUMBERS));
   text_layer_set_text_alignment(s_slot_time_layer, GTextAlignmentCenter);
   layer_add_child(root, text_layer_get_layer(s_slot_time_layer));
 
@@ -3765,62 +3735,50 @@ static void window_load(Window *window) {
   text_layer_set_text_alignment(s_slot_sub_layer, GTextAlignmentCenter);
   layer_add_child(root, text_layer_get_layer(s_slot_sub_layer));
 
-  s_slot_hint_layer = make_bottom_hint(root, bounds, "");
-
   // ── Settings list ─────────────────────────────────────────────────────────
   s_settings_menu_layer = menu_layer_create(GRect(0, content_top, bounds.size.w, content_h));
   menu_layer_set_callbacks(s_settings_menu_layer, NULL, (MenuLayerCallbacks) {
     .get_num_sections  = menu_get_num_sections,
     .get_num_rows      = settings_get_num_rows,
+    .get_cell_height   = menu_get_row_height,
     .draw_row          = settings_draw_row,
     .select_click      = settings_select_callback,
   });
+  menu_layer_set_highlight_colors(s_settings_menu_layer, GColorBlack, GColorWhite);
   menu_layer_set_click_config_onto_window(s_settings_menu_layer, s_window);
   s_settings_menu_ccp = window_get_click_config_provider(s_window);
 
   // ── Timer set picker (分秒ピッカー) ──────────────────────────────────────
   // 分・コロン・秒をまとめて画面中央に配置し、選択中フィールドのハイライト
   // (背景反転) が数字の幅にぴったり収まる（画面端まで伸びない）ようにする。
-  s_tset_title_layer = make_title_bar(root, bounds,
-    "\xe3\x82\xbf\xe3\x82\xa4\xe3\x83\x9e\xe3\x83\xbc\xe8\xa8\xad\xe5\xae\x9a");
-  // UTF-8: "タイマー設定"
-
-  // digit_w は BITHAM_42_BOLD で2桁がちょうど収まる幅。狭すぎると Pebble の
+  // digit_w は大きな数字で2桁がちょうど収まる幅。狭すぎると Pebble の
   // TextLayer が描画しきれず "..." (省略記号) になってしまう（ADR-026）。
   const int tset_digit_w = 70;
   const int tset_colon_w = 20;
-  const int tset_row_h   = 50;
+  const int tset_row_h   = 55;  // 数字が上下の中央に来る高さ
   int tset_total_w = tset_digit_w * 2 + tset_colon_w;
   int tset_start_x = (bounds.size.w - tset_total_w) / 2;
   int tset_row_y   = content_top + (content_h - tset_row_h) / 2;
 
   s_tset_min_layer = text_layer_create(GRect(tset_start_x, tset_row_y, tset_digit_w, tset_row_h));
-  text_layer_set_font(s_tset_min_layer, fonts_get_system_font(FONT_KEY_BITHAM_42_BOLD));
+  text_layer_set_font(s_tset_min_layer, fonts_get_system_font(FONT_KEY_LECO_42_NUMBERS));
   text_layer_set_text_alignment(s_tset_min_layer, GTextAlignmentCenter);
   layer_add_child(root, text_layer_get_layer(s_tset_min_layer));
 
   s_tset_colon_layer = text_layer_create(
     GRect(tset_start_x + tset_digit_w, tset_row_y, tset_colon_w, tset_row_h));
-  text_layer_set_font(s_tset_colon_layer, fonts_get_system_font(FONT_KEY_BITHAM_42_BOLD));
+  text_layer_set_font(s_tset_colon_layer, fonts_get_system_font(FONT_KEY_LECO_42_NUMBERS));
   text_layer_set_text_alignment(s_tset_colon_layer, GTextAlignmentCenter);
   text_layer_set_text(s_tset_colon_layer, ":");
   layer_add_child(root, text_layer_get_layer(s_tset_colon_layer));
 
   s_tset_sec_layer = text_layer_create(
     GRect(tset_start_x + tset_digit_w + tset_colon_w, tset_row_y, tset_digit_w, tset_row_h));
-  text_layer_set_font(s_tset_sec_layer, fonts_get_system_font(FONT_KEY_BITHAM_42_BOLD));
+  text_layer_set_font(s_tset_sec_layer, fonts_get_system_font(FONT_KEY_LECO_42_NUMBERS));
   text_layer_set_text_alignment(s_tset_sec_layer, GTextAlignmentCenter);
   layer_add_child(root, text_layer_get_layer(s_tset_sec_layer));
 
-  s_tset_hint_layer = make_bottom_hint(root, bounds, "");
-  // 実際のヒント文言は refresh_timer_set_screen() が編集中フィールドに
-  // 応じて都度設定する
-
   // ── Alarm (タイマー満了) ──────────────────────────────────────────────────
-  s_alarm_title_layer = make_title_bar(root, bounds,
-    "\xe3\x82\xbf\xe3\x82\xa4\xe3\x83\x9e\xe3\x83\xbc\xe7\xb5\x82\xe4\xba\x86");
-  // UTF-8: "タイマー終了"
-
   const int alarm_msg_h = 60;
   s_alarm_msg_layer = text_layer_create(
     GRect(0, content_top + (content_h - alarm_msg_h) / 2, bounds.size.w, alarm_msg_h + 30));
@@ -3828,11 +3786,6 @@ static void window_load(Window *window) {
   text_layer_set_font(s_alarm_msg_layer, fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD));
   text_layer_set_text_alignment(s_alarm_msg_layer, GTextAlignmentCenter);
   layer_add_child(root, text_layer_get_layer(s_alarm_msg_layer));
-
-  s_alarm_hint_layer = make_bottom_hint(root, bounds,
-    "\xe3\x81\xa9\xe3\x82\x8c\xe3\x81\x8b\xe3\x81\xae\xe3\x83\x9c\xe3\x82\xbf\xe3\x83\xb3"
-    "\xe3\x81\xa7\xe5\x81\x9c\xe6\xad\xa2");
-  // UTF-8: "どれかのボタンで停止"
 
   // ── Show initial screen ───────────────────────────────────────────────────
   to_flow("");
@@ -3846,34 +3799,23 @@ static void window_unload(Window *window) {
   layer_destroy(s_head_layer);
   layer_destroy(s_strip_layer);
 
-  text_layer_destroy(s_home_title_layer);
   menu_layer_destroy(s_home_menu_layer);
   s_home_menu_layer = NULL;
-  text_layer_destroy(s_home_status_layer);
-  s_home_status_layer = NULL;
 
-  text_layer_destroy(s_answer_title_layer);
   text_layer_destroy(s_answer_text_layer);
   scroll_layer_destroy(s_answer_scroll_layer);
-  text_layer_destroy(s_answer_hint_layer);
   heard_cancel();
   layer_destroy(s_heard_bar_layer);
 
-  text_layer_destroy(s_slot_title_layer);
   text_layer_destroy(s_slot_time_layer);
   text_layer_destroy(s_slot_sub_layer);
-  text_layer_destroy(s_slot_hint_layer);
   menu_layer_destroy(s_settings_menu_layer);
 
-  text_layer_destroy(s_tset_title_layer);
   text_layer_destroy(s_tset_min_layer);
   text_layer_destroy(s_tset_colon_layer);
   text_layer_destroy(s_tset_sec_layer);
-  text_layer_destroy(s_tset_hint_layer);
 
-  text_layer_destroy(s_alarm_title_layer);
   text_layer_destroy(s_alarm_msg_layer);
-  text_layer_destroy(s_alarm_hint_layer);
 }
 
 // ---------------------------------------------------------------------------
