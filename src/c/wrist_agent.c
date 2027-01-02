@@ -28,7 +28,7 @@
 #define KEY_LISTEN          18  // phone -> watch: "end"（話し終わり） | "nospeech" | "err:<理由>"
 #define KEY_HEARD           19  // phone -> watch: 聞き取った文
 // 別のアプリを開く（ADR-053）
-#define KEY_APPS            20  // phone -> watch: ホームに出すアプリの一覧（handle_apps() 参照）。空なら行を出さない
+#define KEY_APPS            20  // phone -> watch: 機能の一覧に出すアプリ（handle_apps() 参照）。空なら行を出さない
 #define KEY_APP_STATUS      21  // phone -> watch: 開けなかったときに出す文
 #define KEY_TOOL_RESULT     22  // phone -> watch: 依頼の番号（タイマー/SW と一緒に届く）。watch -> phone: "<番号>:ok:<秒>" 等（ADR-057）
 
@@ -69,12 +69,12 @@
 // Buffer sizes
 // ---------------------------------------------------------------------------
 #define QUERY_BUF_SIZE    512
-#define RESPONSE_BUF_SIZE 512
 
 // ---------------------------------------------------------------------------
 // Conversation history (C-side ring buffer)
 // ---------------------------------------------------------------------------
 #define HIST_CAP    5
+#define FLOW_RESUME_S 300  // 直前のやり取りからこの秒数以内に開いたら、その話から始める（ADR-058）
 #define HIST_Q_SIZE 128
 #define HIST_A_SIZE 512
 typedef struct { char q[HIST_Q_SIZE]; char a[HIST_A_SIZE]; } HistEntry;
@@ -99,6 +99,7 @@ typedef struct { char q[HIST_Q_SIZE]; char a[HIST_A_SIZE]; } HistEntry;
 // PersistentStorage caps a single key at 256 bytes, so HIST_A_SIZE (512) must
 // be split across two keys per entry.
 #define PERSIST_KEY_HIST_META    200
+#define PERSIST_KEY_HIST_TIME    201  // 最後のやり取りの時刻（ADR-058）
 #define PERSIST_KEY_HIST_Q_BASE  210  // +i, i in [0, HIST_CAP)
 #define PERSIST_KEY_HIST_A0_BASE 220  // +i, first 256 bytes of a
 #define PERSIST_KEY_HIST_A1_BASE 230  // +i, remaining bytes of a
@@ -129,13 +130,10 @@ static Slot s_slots[SLOT_COUNT];
 static void trim_utf8_tail(char *buf);
 
 // ---------------------------------------------------------------------------
-// Home menu (単一セクション・固定行リスト)
+// 機能の一覧 (SCREEN_HOME。ADR-058)
 // ---------------------------------------------------------------------------
-// 「話す」「天気」「タイマー」「ストップウォッチ」「会話履歴」はすべて同列の
-// 固定行として並ぶ。タイマー/SW は動的にインスタンスの数だけ行が増えることは
-// せず、常に1行のまま存在し、サブタイトルで状態（未設定/残り・経過時間）を
-// 表現する（ADR-021 参照）。同時に保持できるのはタイマー・SW とも 1 件まで
-// （ADR-022）。
+// 会話の流れのいちばん下の先にある。「天気」「タイマー」「ストップウォッチ」「設定」は固定の項目で、
+// タイマー/SW は状態（未設定/残り・経過時間）をサブタイトルに出す（ADR-021）。並びは home_item() が決める。
 typedef void (*MenuRowCallback)(void);
 typedef const char *(*MenuRowSubtitleFn)(void);  // NULL を返せばサブタイトルなし
 
@@ -146,40 +144,43 @@ typedef struct {
   GBitmap **icon;  // NULL = アイコンなし。実行時に読み込んだ GBitmap* へのポインタ
 } MenuRow;
 
-static void menu_row_talk(void);
 static void menu_item_timer(void);
 static void menu_item_stopwatch(void);
-static void menu_item_history(void);
 static void menu_item_weather(void);
 static void menu_item_settings(void);
 static const char *settings_row_subtitle(void);
-static const char *talk_subtitle(void);
 static const char *timer_row_subtitle(void);
 static const char *stopwatch_row_subtitle(void);
 static const char *no_subtitle(void);
 
 static GBitmap *s_icon_weather;
 
-// 将来の項目追加は配列への追記だけで済む。
-// 設定で選んだ別のアプリの行は、ここには入れず HOME_APP_ROW の位置に差し込む（home_app() 参照）
+// 一覧の項目の番号。別のアプリは HOME_ITEM_APP から順に続く
+enum {
+  HOME_ITEM_WEATHER,
+  HOME_ITEM_TIMER,
+  HOME_ITEM_STOPWATCH,
+  HOME_ITEM_SETTINGS,
+  HOME_ITEM_APP,
+};
+#define HOME_ITEM_NONE 0xFF
+
 static const MenuRow s_home_rows[] = {
-  { "\xe8\xa9\xb1\xe3\x81\x99", menu_row_talk, talk_subtitle, NULL },
-  // UTF-8: "話す"
+  [HOME_ITEM_WEATHER] =
   { "\xe5\xa4\xa9\xe6\xb0\x97", menu_item_weather, no_subtitle, &s_icon_weather },
   // UTF-8: "天気"
+  [HOME_ITEM_TIMER] =
   { "\xe3\x82\xbf\xe3\x82\xa4\xe3\x83\x9e\xe3\x83\xbc", menu_item_timer, timer_row_subtitle, NULL },
   // UTF-8: "タイマー"
-  { "\xe3\x82\xb9\xe3\x83\x88\xe3\x83\x83\xe3\x83\x97\xe3\x82\xa6\xe3\x82\xa9\xe3\x83\x83\xe3\x83\x81",
-    menu_item_stopwatch, stopwatch_row_subtitle, NULL },
+  [HOME_ITEM_STOPWATCH] =
+  { "\xe3\x82\xb9\xe3\x83\x88\xe3\x83\x83\xe3\x83\x97\xe3\x82\xa6\xe3\x82\xa9\xe3\x83\x83\xe3\x83\x81", menu_item_stopwatch, stopwatch_row_subtitle, NULL },
   // UTF-8: "ストップウォッチ"
-  { "\xe4\xbc\x9a\xe8\xa9\xb1\xe5\xb1\xa5\xe6\xad\xb4", menu_item_history, no_subtitle, NULL },
-  // UTF-8: "会話履歴"
+  [HOME_ITEM_SETTINGS] =
   { "\xe8\xa8\xad\xe5\xae\x9a", menu_item_settings, settings_row_subtitle, NULL },
   // UTF-8: "設定"
 };
-#define HOME_APP_ROW 4  // 「ストップウォッチ」の下
 
-// ホームから開く別のアプリ（ADR-053）
+// 一覧から開く別のアプリ（ADR-053）
 typedef struct {
   char id[APP_ID_LEN + 1];
   char name[APP_NAME_SIZE];
@@ -190,19 +191,16 @@ static int     s_app_count;
 // ---------------------------------------------------------------------------
 // Screen states
 // ---------------------------------------------------------------------------
-// 「会話履歴」（ANSWER）に続き、「天気」「タイマー/ストップウォッチ」
-// （SLOT）「タイマー設定」もそれぞれ専用のフルスクリーンビューを持つ。
-// いずれも Pebble Window は増やさず、単一の s_window 内でレイヤーの
-// 表示/非表示と Click Config Provider を切り替えるだけの既存方式を踏襲する。
+// Pebble Window は増やさず、単一の s_window 内でレイヤーの表示/非表示と Click Config Provider を
+// 切り替える。最初の画面は SCREEN_FLOW で、SCREEN_HOME は前のホームから会話の行を抜いた機能の一覧（ADR-058）。
 typedef enum {
+  SCREEN_FLOW,      // 会話の流れ。入るときは show_screen() でなく to_flow() を使う
   SCREEN_HOME,
-  SCREEN_HEARD,     // 聞き取った文と残り時間のバー。ANSWER のレイヤーを使い回す（ADR-047）
-  SCREEN_LISTEN,      // 自前の聞き取り中（ADR-051）。以下 3 つも ANSWER のレイヤーを使い回す
+  SCREEN_HEARD,     // 聞き取った文と残り時間のバー。スクロールできる文の画面（s_answer_*）を使う（ADR-047）
+  SCREEN_LISTEN,      // 自前の聞き取り中（ADR-051）。以下 3 つも同じ画面を使う
   SCREEN_TRANSCRIBE,  // 文字にしている
   SCREEN_STT_FAIL,    // 文字にできなかった
   SCREEN_LOADING,
-  SCREEN_ANSWER,
-  SCREEN_WEATHER,
   SCREEN_SLOT,
   SCREEN_TIMER_SET,
   SCREEN_TIMER_CONFIRM,
@@ -218,16 +216,22 @@ typedef enum {
 // ---------------------------------------------------------------------------
 static Window      *s_window;
 
-// Home
+// Flow
+static Layer       *s_flow_layer;
+static TextLayer   *s_flow_strip_layer;
+
+// Home。隠したレイヤーにもタッチは当たる。メニューは流れや設定の一覧と重なる位置なので、
+// 出していない間は隠すのでなく画面から外す（設定の一覧も同じ）
 static TextLayer   *s_home_title_layer;
 static MenuLayer   *s_home_menu_layer;
 static TextLayer   *s_home_status_layer;
+static uint8_t      s_home_selected;  // 最後に選んだ項目。その画面から戻ったときに選び直す
 
 // Loading
 static TextLayer   *s_loading_title_layer;
 static TextLayer   *s_loading_msg_layer;
 
-// Answer / Weather (会話履歴と天気は同じスクロール可能テキスト表示を共有する)
+// スクロールできる文の画面（聞き取り・Lap 一覧など）
 static TextLayer   *s_answer_title_layer;
 static ScrollLayer *s_answer_scroll_layer;
 static TextLayer   *s_answer_text_layer;
@@ -245,9 +249,7 @@ static TextLayer   *s_slot_sub_layer;
 static TextLayer   *s_slot_hint_layer;
 static int          s_open_slot = -1;  // SCREEN_SLOT が表示中のスロット番号
 
-// Settings list (題と下部ヒントは Slot view のものを使い回す)。
-// 隠したレイヤーにもタッチは当たる。HOME のメニューと重なる位置なので、HOME を
-// タップして設定の行が選ばれないよう、出していない間は隠すのでなく画面から外す。
+// Settings list (題と下部ヒントは Slot view のものを使い回す)
 static MenuLayer   *s_settings_menu_layer;
 
 // Timer set picker (分秒ピッカー)
@@ -271,6 +273,7 @@ static TextLayer   *s_alarm_msg_layer;
 static TextLayer   *s_alarm_hint_layer;
 static AppTimer     *s_alarm_timer;
 static char          s_alarm_label[SLOT_LABEL_SIZE];
+static bool          s_alarm_from_home;  // 機能の一覧か、その先の画面を見ているときに鳴った
 #define ALARM_VIBE_INTERVAL_MS 1000
 
 // HOME click config: menu_layer_set_click_config_onto_window() owns SELECT;
@@ -287,14 +290,16 @@ static DictationSession *s_dictation_session;
 static Screen            s_current_screen;
 
 static char      s_query_buf[QUERY_BUF_SIZE];
-static char      s_response_buf[RESPONSE_BUF_SIZE];
 static char      s_status_buf[64];
 
 static HistEntry s_hist[HIST_CAP];
 static int       s_hist_len  = 0;
-static int       s_hist_view = 0;
+static int       s_hist_view = 0;  // 流れで見ている位置。s_hist_len なら、いちばん下の「話しかける」場所
 static char      s_answer_display[HIST_Q_SIZE + HIST_A_SIZE + 8];
-static char      s_answer_title_text[16];
+
+// 会話の流れ（ADR-058）
+static int16_t   s_flow_scroll;   // 見ている話が画面より長いとき、上から何 px 送ったか
+static char      s_flow_note[64]; // 下の帯に出す、失敗などの文。空なら操作の案内
 
 // 自前の聞き取り（ADR-051）
 typedef enum {
@@ -313,11 +318,6 @@ static int64_t     s_listen_on_ms;    // 音声が流れ始めた時刻
 static bool        s_stt_own;     // 自前の音声認識を使う（PKJS の設定から届く）
 static char        s_stt_err[96];
 
-// 音声経由でタイマー/SWをセットした直後の応答は ANSWER でなく HOME に戻す
-static bool      s_pending_home = false;
-// 「天気」経由の応答は ANSWER でなく SCREEN_WEATHER に表示する
-static bool      s_pending_weather = false;
-
 // 読み上げ（ADR-038）
 static uint8_t   s_volume = SPEAK_VOLUME;
 static uint8_t   s_speed = SPEAK_SPEED;     // 話す速さ（百分率）
@@ -329,15 +329,18 @@ static ClearState s_clear;
 static AppTimer  *s_clear_timer;
 
 static char      s_speak_note[32];    // PKJS からの状態（"prep" / "off" / "err:..."）
-static char      s_speak_hint[48];    // ANSWER / WEATHER の下部ヒント
+static bool      s_speak_result;      // 読み上げの結果（失敗の理由など）を帯に出すか。ほかの話へ移ったら消す
+static bool      s_speak_asked;       // 長押しで頼まれた読み上げか。自動なら「オフ」は知らせない
 
 // ---------------------------------------------------------------------------
 // Forward declarations
 // ---------------------------------------------------------------------------
 static void show_screen(Screen screen);
+static void to_flow(const char *note);
+static void update_tick(void);
 static void speak_stop(void);
 static void speak_start(const char *text);
-static void update_speak_hint(void);
+static void refresh_flow_strip(void);
 static void refresh_setting_screen(void);
 static void send_query(void);
 static void heard_cancel(void);
@@ -350,17 +353,16 @@ static void refresh_transcribe_screen(void);
 static void refresh_stt_fail_screen(void);
 static bool send_command(const char *command);
 static void refresh_clear_screen(void);
-static void refresh_answer_screen(void);
-static void refresh_weather_screen(void);
 static void refresh_slot_screen(void);
 static void refresh_timer_set_screen(void);
 static void refresh_timer_confirm_screen(void);
 static void refresh_laps_screen(void);
 static void refresh_alarm_screen(void);
 static void refresh_home_menu(void);
+static void home_open(void);
 static void set_home_status(const char *text);
-static int handle_timer_set(int32_t seconds, const char *label, bool set_pending_home);
-static int handle_stopwatch_start(const char *label, bool set_pending_home);
+static int handle_timer_set(int32_t seconds, const char *label);
+static int handle_stopwatch_start(const char *label);
 static void clear_history(void);
 static void persist_history(void);
 
@@ -421,7 +423,7 @@ static void format_hms(char *buf, size_t len, int32_t secs) {
 }
 
 // 末尾の文字が途中で切れていたら、その文字だけ落とす。途中で切れた文字が 1 つでもあると、
-// Pebble はその文字列を丸ごと描かない（回答の画面が白紙になる）
+// Pebble はその文字列を丸ごと描かない（答えが白紙になる）
 static void trim_utf8_tail(char *buf) {
   size_t len = strlen(buf);
   size_t start = len;  // 最後の文字の先頭バイト
@@ -491,6 +493,21 @@ static void stop_alarm_vibration(void) {
   }
 }
 
+// 機能の一覧か、そこから開く画面か。会話の側（流れ・聞き取り・考え中）なら false
+static bool screen_is_home_side(Screen screen) {
+  switch (screen) {
+    case SCREEN_FLOW:
+    case SCREEN_HEARD:
+    case SCREEN_LISTEN:
+    case SCREEN_TRANSCRIBE:
+    case SCREEN_STT_FAIL:
+    case SCREEN_LOADING:
+      return false;
+    default:
+      return true;
+  }
+}
+
 static void handle_timer_fired(int idx, bool vibrate) {
   if (idx < 0 || idx >= SLOT_COUNT || s_slots[idx].kind != SLOT_TIMER) return;
   strncpy(s_alarm_label, s_slots[idx].label, SLOT_LABEL_SIZE - 1);
@@ -499,6 +516,7 @@ static void handle_timer_fired(int idx, bool vibrate) {
   refresh_home_menu();
   if (vibrate) {
     start_alarm_vibration();
+    if (s_current_screen != SCREEN_ALARM) s_alarm_from_home = screen_is_home_side(s_current_screen);
     show_screen(SCREEN_ALARM);
   } else {
     snprintf(s_status_buf, sizeof(s_status_buf),
@@ -542,6 +560,17 @@ static void sanitize_slots(void) {
 // ---------------------------------------------------------------------------
 // 会話履歴はユーザーがリセットするまで永続化する（ADR-005 の HIST_CAP=5 方針を踏襲）。
 // 1 キー最大 256 bytes の制約があるため、a (512 bytes) は 2 キーに分割する。
+typedef struct {
+  GSize   q;    // 質問の字の大きさ
+  int16_t a_h;  // 答えの字の高さ。0 ならまだ測っていない
+} FlowSize;
+static FlowSize s_flow_sizes[HIST_CAP];
+
+static void flow_forget_sizes(void) {
+  memset(s_flow_sizes, 0, sizeof(s_flow_sizes));
+  s_flow_scroll = 0;
+}
+
 static void persist_history(void) {
   persist_write_int(PERSIST_KEY_HIST_META, s_hist_len);
   for (int i = 0; i < HIST_CAP; i++) {
@@ -583,12 +612,19 @@ static void history_load(void) {
     s_hist[i].a[HIST_A_SIZE - 1] = '\0';
     trim_utf8_tail(s_hist[i].a);
   }
-  s_hist_view = s_hist_len > 0 ? s_hist_len - 1 : 0;
+  // 直前のやり取りからすぐなら、その話から始める。過ぎていれば「話しかける」場所から（ADR-058）
+  s_hist_view = s_hist_len;
+  if (s_hist_len > 0 && persist_exists(PERSIST_KEY_HIST_TIME)) {
+    time_t ago = time(NULL) - (time_t)persist_read_int(PERSIST_KEY_HIST_TIME);
+    if (ago >= 0 && ago < FLOW_RESUME_S) s_hist_view = s_hist_len - 1;
+  }
 }
 
 static void clear_history(void) {
   s_hist_len  = 0;
   s_hist_view = 0;
+  flow_forget_sizes();
+  persist_delete(PERSIST_KEY_HIST_TIME);
   persist_history();
 }
 
@@ -601,14 +637,15 @@ static void push_history(const char *q, const char *a) {
   copy_utf8(s_hist[s_hist_len].a, a, HIST_A_SIZE);
   s_hist_len++;
   s_hist_view = s_hist_len - 1;
+  flow_forget_sizes();
+  persist_write_int(PERSIST_KEY_HIST_TIME, (int32_t)time(NULL));
   persist_history();
 }
 
 // ---------------------------------------------------------------------------
-// Answer / Weather (共有のスクロール可能テキスト表示)
+// スクロールできる文の画面 (聞き取り・Lap 一覧など)
 // ---------------------------------------------------------------------------
-// 会話履歴 (ANSWER) と天気 (WEATHER) は同じレイヤー構成（タイトル+スクロール
-// 本文+下部ヒント）を使い回す。タイトル・本文・ヒントの中身だけ差し替える。
+// タイトル+スクロール本文+下部ヒントのレイヤーを使い回し、中身だけ差し替える。
 static void set_answer_style_content(const char *title, const char *body, const char *hint) {
   text_layer_set_text(s_answer_title_layer, title);
   strncpy(s_answer_display, body, sizeof(s_answer_display) - 1);
@@ -630,31 +667,228 @@ static void set_answer_style_content(const char *title, const char *body, const 
   scroll_layer_set_content_offset(s_answer_scroll_layer, GPointZero, false);
 }
 
-static void refresh_answer_screen(void) {
-  if (s_hist_len == 0) return;
-  HistEntry *e = &s_hist[s_hist_view];
-  char body[HIST_Q_SIZE + HIST_A_SIZE + 8];
-  snprintf(body, sizeof(body), "Q: %s\n\nA: %s", e->q, e->a);
-  snprintf(s_answer_title_text, sizeof(s_answer_title_text),
-           "%d/%d", s_hist_view + 1, s_hist_len);
-  set_answer_style_content(s_answer_title_text, body, "");
-  update_speak_hint();
+// ---------------------------------------------------------------------------
+// 会話の流れ (SCREEN_FLOW、ADR-058)
+// ---------------------------------------------------------------------------
+// s_hist を古い順に縦につなぎ、最後に「話しかける」場所を置いた 1 枚の絵を、上下に動かして見せる。
+// 見ている話は上端にそろえる。ただし下が余るときは、余らないところまで下げて、前の話の終わりを見せる。
+#define FLOW_TOP         24   // 時刻の行。この下に流れを描く
+#define FLOW_MARGIN      6
+#define FLOW_BUBBLE_W    166  // 質問の字の幅の上限
+#define FLOW_BUBBLE_PAD  7
+#define FLOW_Q_EXTRA     12   // 質問の字の高さに足す、吹き出しの余白と、答えまでの間
+#define FLOW_A_EXTRA     10   // 答えの字の下から、区切りの線まで
+#define FLOW_GAP         10   // 区切りの線から、次の話まで
+#define FLOW_NEW_H       62   // 「話しかける」場所の高さ
+#define FLOW_STEP        96   // 長い答えを 1 回で送る量（4 行分）
+
+static GRect flow_bounds(void) {
+  return layer_get_bounds(s_flow_layer);
 }
 
-static void refresh_weather_screen(void) {
-  char body[HIST_Q_SIZE + HIST_A_SIZE + 8];
-  snprintf(body, sizeof(body), "%s", s_response_buf);
-  set_answer_style_content(
-    "\xe5\xa4\xa9\xe6\xb0\x97",  // UTF-8: "天気"
-    body, "");
-  update_speak_hint();
+static int16_t flow_view_h(void) {
+  return flow_bounds().size.h - FLOW_TOP;
+}
+
+static const FlowSize *flow_size(int i) {
+  FlowSize *size = &s_flow_sizes[i];
+  if (size->a_h == 0) {
+    size->q = graphics_text_layout_get_content_size(
+      s_hist[i].q, fonts_get_system_font(FONT_KEY_GOTHIC_18), GRect(0, 0, FLOW_BUBBLE_W, 2000),
+      GTextOverflowModeWordWrap, GTextAlignmentLeft);
+    size->a_h = graphics_text_layout_get_content_size(
+      s_hist[i].a, fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD),
+      GRect(0, 0, flow_bounds().size.w - FLOW_MARGIN * 2, 4000),
+      GTextOverflowModeWordWrap, GTextAlignmentLeft).h;
+    if (size->a_h <= 0) size->a_h = 1;
+  }
+  return size;
+}
+
+static int16_t flow_height(int i) {
+  if (i >= s_hist_len) return FLOW_NEW_H;
+  const FlowSize *size = flow_size(i);
+  return size->q.h + FLOW_Q_EXTRA + size->a_h + FLOW_A_EXTRA + FLOW_GAP;
+}
+
+// 見ている話の終わりまで送るのに必要な量。画面に収まっていれば 0
+static int16_t flow_scroll_max(void) {
+  int16_t over = flow_height(s_hist_view) - FLOW_GAP - flow_view_h();
+  return s_hist_view < s_hist_len && over > 0 ? over : 0;
+}
+
+// 見ている話の上端の y
+static int16_t flow_anchor(void) {
+  int16_t view_h = flow_view_h();
+  int16_t below = 0;
+  for (int i = s_hist_view; i <= s_hist_len && below < view_h; i++) below += flow_height(i);
+  if (below >= view_h) return FLOW_TOP - s_flow_scroll;
+  int16_t room = view_h - below;
+  int16_t above = 0;
+  for (int i = s_hist_view - 1; i >= 0 && above < room; i--) above += flow_height(i);
+  return FLOW_TOP + (above < room ? above : room);
+}
+
+static void flow_draw_entry(GContext *ctx, int i, int16_t y) {
+  GRect b = flow_bounds();
+  bool current = i == s_hist_view;  // 見ている話だけ濃く描く
+  if (i >= s_hist_len) {
+    graphics_context_set_text_color(ctx, current ? GColorBlack : GColorLightGray);
+    graphics_draw_text(ctx, "\xe8\xa9\xb1\xe3\x81\x97\xe3\x81\x8b\xe3\x81\x91\xe3\x82\x8b",  // UTF-8: "話しかける"
+                       fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD),
+                       GRect(FLOW_MARGIN, y, b.size.w - FLOW_MARGIN * 2, 30),
+                       GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
+    if (!current) return;
+    graphics_context_set_text_color(ctx, GColorDarkGray);
+    graphics_draw_text(ctx, s_hist_len > 0
+                         ? "\xe4\xb8\x8a:\xe5\x89\x8d\xe3\x81\xae\xe8\xa9\xb1  \xe4\xb8\x8b:\xe6\xa9\x9f\xe8\x83\xbd"   // UTF-8: "上:前の話  下:機能"
+                         : "\xe4\xb8\x8b:\xe6\xa9\x9f\xe8\x83\xbd",               // UTF-8: "下:機能"
+                       fonts_get_system_font(FONT_KEY_GOTHIC_18),
+                       GRect(FLOW_MARGIN, y + 30, b.size.w - FLOW_MARGIN * 2, 24),
+                       GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
+    return;
+  }
+
+  const FlowSize *size = flow_size(i);
+  int16_t bubble_w = size->q.w + FLOW_BUBBLE_PAD * 2;
+  GRect bubble = GRect(b.size.w - bubble_w - FLOW_MARGIN, y, bubble_w, size->q.h + 8);
+  if (current) {
+    graphics_context_set_fill_color(ctx, GColorLightGray);
+    graphics_fill_rect(ctx, bubble, 8, GCornersAll);
+  } else {
+    graphics_context_set_stroke_color(ctx, GColorLightGray);
+    graphics_draw_round_rect(ctx, bubble, 8);
+  }
+  graphics_context_set_text_color(ctx, current ? GColorBlack : GColorDarkGray);
+  graphics_draw_text(ctx, s_hist[i].q, fonts_get_system_font(FONT_KEY_GOTHIC_18),
+                     GRect(bubble.origin.x + FLOW_BUBBLE_PAD, y, FLOW_BUBBLE_W, size->q.h + 8),  // 測ったときと同じ幅
+                     GTextOverflowModeWordWrap, GTextAlignmentLeft, NULL);
+
+  int16_t a_y = y + size->q.h + FLOW_Q_EXTRA;
+  int16_t line_y = a_y + size->a_h + FLOW_A_EXTRA;
+  if (a_y < b.size.h && line_y > FLOW_TOP) {  // 画面の外の長い答えは、並べる計算もさせない
+    graphics_context_set_text_color(ctx, current ? GColorBlack : GColorLightGray);
+    graphics_draw_text(ctx, s_hist[i].a, fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD),
+                       GRect(FLOW_MARGIN, a_y, b.size.w - FLOW_MARGIN * 2, size->a_h + 8),
+                       GTextOverflowModeWordWrap, GTextAlignmentLeft, NULL);
+  }
+  graphics_context_set_fill_color(ctx, GColorLightGray);
+  graphics_fill_rect(ctx, GRect(FLOW_MARGIN, line_y, b.size.w - FLOW_MARGIN * 2, 1), 0, GCornerNone);
+}
+
+static void flow_draw(Layer *layer, GContext *ctx) {
+  GRect b = flow_bounds();
+  int16_t anchor = flow_anchor();
+  int16_t y = anchor;
+  for (int i = s_hist_view; i <= s_hist_len && y < b.size.h; i++) {
+    flow_draw_entry(ctx, i, y);
+    y += flow_height(i);
+  }
+  y = anchor;
+  for (int i = s_hist_view - 1; i >= 0 && y > FLOW_TOP; i--) {
+    y -= flow_height(i);
+    flow_draw_entry(ctx, i, y);
+  }
+
+  // 時刻の行は、流れの上に重ねて描く
+  graphics_context_set_fill_color(ctx, GColorWhite);
+  graphics_fill_rect(ctx, GRect(0, 0, b.size.w, FLOW_TOP - 2), 0, GCornerNone);
+  char now[12];
+  clock_copy_time_string(now, sizeof(now));
+  graphics_context_set_text_color(ctx, GColorDarkGray);
+  graphics_draw_text(ctx, now, fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD),
+                     GRect(0, -2, b.size.w - FLOW_MARGIN, 24),
+                     GTextOverflowModeTrailingEllipsis, GTextAlignmentRight, NULL);
+}
+
+static void refresh_flow(void) {
+  layer_mark_dirty(s_flow_layer);
+  refresh_flow_strip();
+}
+
+// 流れに戻る。見ていた位置は変えない。note は下の帯に出す文で、ボタンを押すと消える
+static void to_flow(const char *note) {
+  copy_utf8(s_flow_note, note, sizeof(s_flow_note));
+  s_speak_result = false;
+  show_screen(SCREEN_FLOW);
+}
+
+static void flow_go(int view) {
+  speak_stop();
+  s_speak_result = false;
+  s_flow_note[0] = '\0';
+  s_hist_view = view;
+  s_flow_scroll = 0;
+  refresh_flow();
+}
+
+static void flow_scroll_to(int16_t scroll) {
+  s_flow_scroll = scroll;
+  s_flow_note[0] = '\0';
+  refresh_flow();
+}
+
+// どこを見ていても話せる。読み上げ中なら、止めて聞く
+static void flow_select_click(ClickRecognizerRef r, void *ctx) {
+  speak_stop();
+  s_flow_note[0] = '\0';
+  start_listening();
+}
+
+static void flow_select_long_click(ClickRecognizerRef r, void *ctx) {
+  if (pcm_player_stats()->state != PcmPlayerIdle) {
+    speak_stop();
+    return;
+  }
+  if (s_hist_view >= s_hist_len) return;
+  s_flow_note[0] = '\0';
+  s_speak_asked = true;
+  speak_start(s_hist[s_hist_view].a);
+}
+
+static void flow_up_click(ClickRecognizerRef r, void *ctx) {
+  if (s_flow_scroll > 0) {
+    flow_scroll_to(s_flow_scroll > FLOW_STEP ? s_flow_scroll - FLOW_STEP : 0);
+  } else if (s_hist_view > 0) {
+    flow_go(s_hist_view - 1);
+  }
+}
+
+static void flow_down_click(ClickRecognizerRef r, void *ctx) {
+  int16_t max = flow_scroll_max();
+  if (s_flow_scroll < max) {
+    flow_scroll_to(s_flow_scroll + FLOW_STEP < max ? s_flow_scroll + FLOW_STEP : max);
+  } else if (s_hist_view < s_hist_len) {
+    flow_go(s_hist_view + 1);
+  } else {
+    home_open();
+  }
+}
+
+static void flow_back_click(ClickRecognizerRef r, void *ctx) {
+  if (pcm_player_stats()->state != PcmPlayerIdle) {
+    speak_stop();
+  } else {
+    window_stack_remove(s_window, true);
+  }
+}
+
+static void flow_click_config(void *ctx) {
+  window_single_click_subscribe(BUTTON_ID_SELECT, flow_select_click);
+  window_long_click_subscribe(BUTTON_ID_SELECT, 700, flow_select_long_click, NULL);
+  window_single_click_subscribe(BUTTON_ID_UP, flow_up_click);
+  window_single_click_subscribe(BUTTON_ID_DOWN, flow_down_click);
+  window_single_click_subscribe(BUTTON_ID_BACK, flow_back_click);
 }
 
 // ---------------------------------------------------------------------------
-// Home menu (MenuLayer)
+// 機能の一覧 (SCREEN_HOME、MenuLayer)
 // ---------------------------------------------------------------------------
+// 空なら、操作の案内に戻す
 static void set_home_status(const char *text) {
-  if (s_home_status_layer) text_layer_set_text(s_home_status_layer, text);
+  if (!s_home_status_layer) return;
+  text_layer_set_text(s_home_status_layer, text[0] ? text : "SEL:\xe9\x96\x8b\xe3\x81\x8f BACK:\xe6\x88\xbb\xe3\x82\x8b");
+  // UTF-8: "SEL:開く BACK:戻る"
 }
 
 static void refresh_home_menu(void) {
@@ -681,17 +915,48 @@ static uint16_t home_row_count(void) {
   return ARRAY_LENGTH(s_home_rows) + s_app_count;
 }
 
-// index 番目の行が別のアプリならそれ。そうでなければ NULL
-static const HomeApp *home_app(uint16_t index) {
-  if (index < HOME_APP_ROW || index >= HOME_APP_ROW + s_app_count) return NULL;
-  return &s_apps[index - HOME_APP_ROW];
+static bool slot_kind_running(SlotKind kind) {
+  for (int i = 0; i < SLOT_COUNT; i++) {
+    if (s_slots[i].kind == kind && s_slots[i].running) return true;
+  }
+  return false;
 }
 
-// index 番目の行。別のアプリの行と範囲の外は NULL
-static const MenuRow *home_row(uint16_t index) {
-  if (home_app(index)) return NULL;
-  if (index >= HOME_APP_ROW) index -= s_app_count;
-  return index < ARRAY_LENGTH(s_home_rows) ? &s_home_rows[index] : NULL;
+// index 番目の行に出す項目。動いているタイマーと SW を先頭に出す。範囲の外は HOME_ITEM_NONE
+static uint8_t home_item(uint16_t index) {
+  uint8_t items[ARRAY_LENGTH(s_home_rows) + APP_MAX];
+  uint16_t count = 0;
+  bool timer = slot_kind_running(SLOT_TIMER);
+  bool stopwatch = slot_kind_running(SLOT_STOPWATCH);
+  if (timer) items[count++] = HOME_ITEM_TIMER;
+  if (stopwatch) items[count++] = HOME_ITEM_STOPWATCH;
+  items[count++] = HOME_ITEM_WEATHER;
+  if (!timer) items[count++] = HOME_ITEM_TIMER;
+  if (!stopwatch) items[count++] = HOME_ITEM_STOPWATCH;
+  for (int i = 0; i < s_app_count; i++) items[count++] = HOME_ITEM_APP + i;
+  items[count++] = HOME_ITEM_SETTINGS;
+  return index < count ? items[index] : HOME_ITEM_NONE;
+}
+
+// 項目が別のアプリならそれ。そうでなければ NULL
+static const HomeApp *home_app(uint8_t item) {
+  return item >= HOME_ITEM_APP && item < HOME_ITEM_APP + s_app_count ? &s_apps[item - HOME_ITEM_APP] : NULL;
+}
+
+// その項目の行を選ぶ。なければ先頭の行
+static void home_select_item(uint8_t item) {
+  uint16_t row = 0;
+  for (uint16_t i = 0; i < home_row_count(); i++) {
+    if (home_item(i) == item) row = i;
+  }
+  menu_layer_set_selected_index(s_home_menu_layer, MenuIndex(0, row), MenuRowAlignCenter, false);
+}
+
+// 流れのいちばん下から、機能の一覧を開く
+static void home_open(void) {
+  set_home_status("");
+  s_home_selected = home_item(0);
+  show_screen(SCREEN_HOME);
 }
 
 static uint16_t menu_get_num_rows(MenuLayer *menu, uint16_t section, void *ctx) {
@@ -700,15 +965,16 @@ static uint16_t menu_get_num_rows(MenuLayer *menu, uint16_t section, void *ctx) 
 
 static void menu_draw_row(GContext *ctx, const Layer *cell_layer,
                           MenuIndex *index, void *data) {
-  const HomeApp *app = home_app(index->row);
+  uint8_t item = home_item(index->row);
+  const HomeApp *app = home_app(item);
   if (app) {
     menu_cell_basic_draw(ctx, cell_layer, app->name,
                          "\xe3\x82\xa2\xe3\x83\x97\xe3\x83\xaa\xe3\x82\x92\xe9\x96\x8b\xe3\x81\x8f", NULL);
     // UTF-8: "アプリを開く"
     return;
   }
-  const MenuRow *row = home_row(index->row);
-  if (!row) return;
+  if (item >= ARRAY_LENGTH(s_home_rows)) return;
+  const MenuRow *row = &s_home_rows[item];
   GBitmap *icon = row->icon ? *row->icon : NULL;
   menu_cell_basic_draw(ctx, cell_layer, row->title, row->subtitle(), icon);
 }
@@ -724,11 +990,6 @@ static const char *settings_row_subtitle(void) {
   snprintf(buf, sizeof(buf), "\xe9\x9f\xb3\xe9\x87\x8f %d \xe9\x80\x9f\xe3\x81\x95 %d.%02d",
            (int)s_volume, s_speed / 100, s_speed % 100);  // UTF-8: "音量 %d 速さ %d.%02d"
   return buf;
-}
-
-static const char *talk_subtitle(void) {
-  return "Select\xe3\x81\xa7\xe9\x9f\xb3\xe5\xa3\xb0\xe5\x85\xa5\xe5\x8a\x9b";
-  // UTF-8: "Selectで音声入力"
 }
 
 static const char *slot_kind_row_subtitle(SlotKind kind) {
@@ -949,7 +1210,7 @@ static void slot_click_config(void *ctx) {
 }
 
 // ---------------------------------------------------------------------------
-// SCREEN_LAPS (SW の Lap 履歴一覧。ANSWER/WEATHER と同じ共有レイヤーを使う)
+// SCREEN_LAPS (SW の Lap 履歴一覧。スクロールできる文の画面を使う)
 // ---------------------------------------------------------------------------
 static void refresh_laps_screen(void) {
   if (s_open_slot < 0 || s_slots[s_open_slot].kind != SLOT_STOPWATCH) return;
@@ -1110,7 +1371,7 @@ static void refresh_timer_confirm_screen(void) {
 // 既存タイマーを指していることはなく、常に新規作成として扱ってよい。
 static void tconfirm_select_click(ClickRecognizerRef r, void *ctx) {
   int32_t seconds = (int32_t)(s_ts_minutes * 60 + s_ts_seconds);
-  int idx = handle_timer_set(seconds, NULL, false);
+  int idx = handle_timer_set(seconds, NULL);
   if (idx >= 0) {
     s_open_slot = idx;
     show_screen(SCREEN_SLOT);
@@ -1140,9 +1401,14 @@ static void refresh_alarm_screen(void) {
                       // "タイマー終了"
 }
 
+// 鳴る前に見ていた側（機能の一覧か、会話の流れ）に戻る
 static void alarm_dismiss_click(ClickRecognizerRef r, void *ctx) {
   stop_alarm_vibration();
-  show_screen(SCREEN_HOME);
+  if (s_alarm_from_home) {
+    show_screen(SCREEN_HOME);
+  } else {
+    to_flow("");
+  }
 }
 
 static void alarm_click_config(void *ctx) {
@@ -1155,10 +1421,6 @@ static void alarm_click_config(void *ctx) {
 // ---------------------------------------------------------------------------
 // Menu row callbacks
 // ---------------------------------------------------------------------------
-static void menu_row_talk(void) {
-  start_listening();
-}
-
 // ---------------------------------------------------------------------------
 // 別のアプリを開く（ADR-053）。ウォッチだけでは開けないので、PKJS に頼む
 // ---------------------------------------------------------------------------
@@ -1247,23 +1509,19 @@ static void handle_apps(const char *list) {
   }
 
   // 行の数が変わっても、選んでいる項目を変えない。その項目がなくなったら先頭に戻す
-  uint16_t selected = menu_layer_get_selected_index(s_home_menu_layer).row;
-  const MenuRow *row = home_row(selected);
+  uint8_t item = home_item(menu_layer_get_selected_index(s_home_menu_layer).row);
+  const HomeApp *selected = home_app(item);
   char id[APP_ID_LEN + 1] = "";
-  if (home_app(selected)) strcpy(id, home_app(selected)->id);
+  if (selected) strcpy(id, selected->id);
   apps_parse(list);
-  uint16_t moved = 0;
-  for (uint16_t i = 0; i < home_row_count(); i++) {
-    const HomeApp *app = home_app(i);
-    if (app ? strcmp(app->id, id) == 0 : home_row(i) == row) {
-      moved = i;
-      break;
+  if (selected) {
+    item = HOME_ITEM_NONE;
+    for (int i = 0; i < s_app_count; i++) {
+      if (strcmp(s_apps[i].id, id) == 0) item = HOME_ITEM_APP + i;
     }
   }
   refresh_home_menu();
-  if (moved != selected) {
-    menu_layer_set_selected_index(s_home_menu_layer, MenuIndex(0, moved), MenuRowAlignCenter, false);
-  }
+  home_select_item(item);
 }
 
 // 失敗の知らせが来た。待つのをやめた依頼のものなら false。知らせは頼んだ順に来るとみなす
@@ -1279,15 +1537,6 @@ static void handle_app_status(const char *status) {
   strncpy(s_app_status, status, sizeof(s_app_status) - 1);
   s_app_status[sizeof(s_app_status) - 1] = '\0';
   app_wait_end(s_app_status);
-}
-
-static void menu_item_history(void) {
-  if (s_hist_len > 0) {
-    s_hist_view = s_hist_len - 1;
-    show_screen(SCREEN_ANSWER);
-  } else {
-    set_home_status("\xe5\xb1\xa5\xe6\xad\xb4\xe3\x81\xaa\xe3\x81\x97");  // "履歴なし"
-  }
 }
 
 // 未設定ならタイマー設定画面(分秒ピッカー)へ、設定済みなら専用ビュー
@@ -1339,33 +1588,36 @@ static void menu_item_stopwatch(void) {
 
 // 音声を使わず「今日の天気を教えて」を送信する。既存の get_weather ツール（JS 側）が
 // 応答するため、ここでは通常の音声質問と同じ send_query() の経路をそのまま再利用する。
-// 応答表示は ANSWER でなく専用の SCREEN_WEATHER に出す (s_pending_weather 参照)。
+// 応答も、ほかの質問と同じように流れに出る。
 static void menu_item_weather(void) {
   snprintf(s_query_buf, QUERY_BUF_SIZE, "%s",
     "\xe4\xbb\x8a\xe6\x97\xa5\xe3\x81\xae\xe5\xa4\xa9\xe6\xb0\x97\xe3\x82\x92"
     "\xe6\x95\x99\xe3\x81\x88\xe3\x81\xa6");
   // UTF-8: "今日の天気を教えて"
-  s_pending_weather = true;
   send_query();
 }
 
+// 別の操作を始めたら、開くのを待つのをやめる。あとから届く文で、その操作の表示を消さない
+static void app_wait_drop(void) {
+  if (!s_app_timer) return;
+  s_app_dropped++;
+  app_wait_end("");
+}
+
 static void menu_select_callback(MenuLayer *menu, MenuIndex *index, void *ctx) {
-  const HomeApp *app = home_app(index->row);
+  uint8_t item = home_item(index->row);
+  s_home_selected = item;
+  const HomeApp *app = home_app(item);
   if (app) {
     menu_item_app(app);
     return;
   }
-  // 別の操作を始めたら、開くのを待つのをやめる。あとから届く文で、その操作の表示を消さない
-  if (s_app_timer) {
-    s_app_dropped++;
-    app_wait_end("");
-  }
-  const MenuRow *row = home_row(index->row);
-  if (row) row->callback();
+  app_wait_drop();
+  if (item < ARRAY_LENGTH(s_home_rows)) s_home_rows[item].callback();
 }
 
 // ---------------------------------------------------------------------------
-// TickTimerService (home / slot-view foreground only; redraw recomputes from
+// TickTimerService (flow / home / slot-view foreground only; redraw recomputes from
 // timestamps)
 // ---------------------------------------------------------------------------
 static void tick_handler(struct tm *tick_time, TimeUnits units_changed) {
@@ -1383,6 +1635,19 @@ static void tick_handler(struct tm *tick_time, TimeUnits units_changed) {
     layer_mark_dirty(menu_layer_get_layer(s_home_menu_layer));
   } else if (s_current_screen == SCREEN_SLOT) {
     refresh_slot_screen();
+  } else if (s_current_screen == SCREEN_FLOW && (units_changed & MINUTE_UNIT)) {
+    layer_mark_dirty(s_flow_layer);  // 右上の時刻
+  }
+}
+
+// 流れの画面は、動いているタイマーの満了を見張るときだけ毎秒にする。ほかは時刻のために毎分でよい
+static void update_tick(void) {
+  if (s_current_screen == SCREEN_HOME || s_current_screen == SCREEN_SLOT) {
+    tick_timer_service_subscribe(SECOND_UNIT, tick_handler);
+  } else if (s_current_screen == SCREEN_FLOW) {
+    tick_timer_service_subscribe(slot_kind_running(SLOT_TIMER) ? SECOND_UNIT : MINUTE_UNIT, tick_handler);
+  } else {
+    tick_timer_service_unsubscribe();
   }
 }
 
@@ -1390,8 +1655,10 @@ static void tick_handler(struct tm *tick_time, TimeUnits units_changed) {
 // Layer visibility
 // ---------------------------------------------------------------------------
 static void hide_all_screens(void) {
+  layer_set_hidden(s_flow_layer, true);
+  layer_set_hidden(text_layer_get_layer(s_flow_strip_layer), true);
   layer_set_hidden(text_layer_get_layer(s_home_title_layer), true);
-  layer_set_hidden(menu_layer_get_layer(s_home_menu_layer), true);
+  layer_remove_from_parent(menu_layer_get_layer(s_home_menu_layer));
   layer_set_hidden(text_layer_get_layer(s_home_status_layer), true);
   layer_set_hidden(text_layer_get_layer(s_loading_title_layer), true);
   layer_set_hidden(text_layer_get_layer(s_loading_msg_layer), true);
@@ -1415,25 +1682,8 @@ static void hide_all_screens(void) {
 }
 
 // ---------------------------------------------------------------------------
-// Click handlers (ANSWER / WEATHER / LOADING)
+// Click handlers (スクロールできる文の画面・LOADING)
 // ---------------------------------------------------------------------------
-// 中ボタン: 読み上げ中なら止め、止まっていれば表示中の回答を読み上げる（ADR-038）
-static void answer_select_click(ClickRecognizerRef r, void *ctx) {
-  if (pcm_player_stats()->state != PcmPlayerIdle) {
-    speak_stop();
-    return;
-  }
-  if (s_current_screen == SCREEN_WEATHER) {
-    speak_start(s_response_buf);
-  } else if (s_hist_len > 0) {
-    speak_start(s_hist[s_hist_view].a);
-  }
-}
-
-static void answer_back_click(ClickRecognizerRef r, void *ctx) {
-  show_screen(SCREEN_HOME);
-}
-
 static void answer_up_click(ClickRecognizerRef r, void *ctx) {
   GPoint offset = scroll_layer_get_content_offset(s_answer_scroll_layer);
   offset.y += 30;
@@ -1447,32 +1697,6 @@ static void answer_down_click(ClickRecognizerRef r, void *ctx) {
   scroll_layer_set_content_offset(s_answer_scroll_layer, offset, true);
 }
 
-static void answer_up_long_click(ClickRecognizerRef r, void *ctx) {
-  if (s_hist_view > 0) {
-    speak_stop();
-    s_hist_view--;
-    refresh_answer_screen();
-  }
-}
-
-static void answer_down_long_click(ClickRecognizerRef r, void *ctx) {
-  if (s_hist_view < s_hist_len - 1) {
-    speak_stop();
-    s_hist_view++;
-    refresh_answer_screen();
-  }
-}
-
-static void answer_click_config(void *ctx) {
-  window_single_click_subscribe(BUTTON_ID_SELECT, answer_select_click);
-  window_single_click_subscribe(BUTTON_ID_BACK, answer_back_click);
-  window_single_click_subscribe(BUTTON_ID_UP, answer_up_click);
-  window_single_click_subscribe(BUTTON_ID_DOWN, answer_down_click);
-  window_long_click_subscribe(BUTTON_ID_UP, 500, answer_up_long_click, NULL);
-  window_long_click_subscribe(BUTTON_ID_DOWN, 500, answer_down_long_click, NULL);
-}
-
-// 天気は単発の応答表示のため、履歴前後移動・リセットの長押しはバインドしない
 // ---------------------------------------------------------------------------
 // Settings (音量・話す速さ。ADR-038、一覧は ADR-055)
 // ---------------------------------------------------------------------------
@@ -1601,8 +1825,8 @@ static void handle_cleared(void) {
   clear_history();
   if (s_current_screen == SCREEN_CLEAR || s_current_screen == SCREEN_SETTINGS) {
     show_screen(SCREEN_SETTINGS);
-  } else if (s_current_screen == SCREEN_ANSWER) {
-    show_screen(SCREEN_HOME);
+  } else if (s_current_screen == SCREEN_FLOW) {
+    to_flow("");
   }
 }
 
@@ -1709,13 +1933,6 @@ static void menu_item_settings(void) {
   show_screen(SCREEN_SETTINGS);
 }
 
-static void weather_click_config(void *ctx) {
-  window_single_click_subscribe(BUTTON_ID_SELECT, answer_select_click);
-  window_single_click_subscribe(BUTTON_ID_BACK, answer_back_click);
-  window_single_click_subscribe(BUTTON_ID_UP, answer_up_click);
-  window_single_click_subscribe(BUTTON_ID_DOWN, answer_down_click);
-}
-
 // Lap 一覧は HOME でなく SLOT (ストップウォッチ操作画面) へ戻る
 static void laps_back_click(ClickRecognizerRef r, void *ctx) {
   show_screen(SCREEN_SLOT);
@@ -1811,15 +2028,13 @@ static void heard_click_config(void *ctx) {
 // 結果は KEY_HEARD で届き、標準の Dictation と同じ SCREEN_HEARD へ進む。
 static void start_dictation(void) {
   if (!s_dictation_session) {
-    set_home_status("\xe3\x83\x9e\xe3\x82\xa4\xe3\x82\xaf\xe9\x9d\x9e\xe5\xaf\xbe\xe5\xbf\x9c");
+    to_flow("\xe3\x83\x9e\xe3\x82\xa4\xe3\x82\xaf\xe9\x9d\x9e\xe5\xaf\xbe\xe5\xbf\x9c");
     // UTF-8: "マイク非対応"
-    show_screen(SCREEN_HOME);
     return;
   }
   if (dictation_session_start(s_dictation_session) != DictationSessionStatusSuccess) {
-    set_home_status("\xe9\x9f\xb3\xe5\xa3\xb0\xe5\x85\xa5\xe5\x8a\x9b\xe3\x82\x92\xe9\x96\x8b\xe5\xa7\x8b\xe3\x81\xa7\xe3\x81\x8d\xe3\x81\x9a");
+    to_flow("\xe9\x9f\xb3\xe5\xa3\xb0\xe5\x85\xa5\xe5\x8a\x9b\xe3\x82\x92\xe9\x96\x8b\xe5\xa7\x8b\xe3\x81\xa7\xe3\x81\x8d\xe3\x81\x9a");
     // UTF-8: "音声入力を開始できず"
-    show_screen(SCREEN_HOME);
   }
 }
 
@@ -1851,10 +2066,9 @@ static void listen_cancel(void) {
   send_command("listen_cancel");  // 届かなくても、次の聞き取りの開始で捨てられる
 }
 
-static void listen_to_home(const char *status) {
+static void listen_to_flow(const char *note) {
   listen_reset();
-  set_home_status(status);
-  show_screen(SCREEN_HOME);
+  to_flow(note);
 }
 
 static void stt_fail(const char *reason) {
@@ -1881,7 +2095,7 @@ static void enter_transcribe(void) {
 static void listen_timeout(void *ctx) {
   s_listen_timer = NULL;
   listen_cancel();
-  listen_to_home("\xe8\x81\x9e\xe3\x81\x8d\xe5\x8f\x96\xe3\x82\x8a\xe3\x81\x8c\xe4\xb8\xad\xe6\x96\xad");
+  listen_to_flow("\xe8\x81\x9e\xe3\x81\x8d\xe5\x8f\x96\xe3\x82\x8a\xe3\x81\x8c\xe4\xb8\xad\xe6\x96\xad");
   // UTF-8: "聞き取りが中断"
 }
 
@@ -1921,13 +2135,13 @@ static void listen_begin(void) {
     MicStreamStartResult result = listen_open_mic();
     if (result == MicStreamStartOk) return;
     if (result == MicStreamStartErrNotForeground) {  // 待っている間に、通知などが前に出た
-      listen_to_home("\xe9\x80\x9a\xe7\x9f\xa5\xe3\x81\xaa\xe3\x81\xa9\xe3\x81\xa7\xe4\xb8\xad\xe6\x96\xad");
+      listen_to_flow("\xe9\x80\x9a\xe7\x9f\xa5\xe3\x81\xaa\xe3\x81\xa9\xe3\x81\xa7\xe4\xb8\xad\xe6\x96\xad");
       // UTF-8: "通知などで中断"
       return;
     }
     // ほかの理由（古いファームウェア、スマホと未接続など）なら、標準の音声入力に任せる
   }
-  if (s_current_screen == SCREEN_LISTEN) show_screen(SCREEN_HOME);
+  if (s_current_screen == SCREEN_LISTEN) to_flow("");
   start_dictation();
 }
 
@@ -1980,16 +2194,16 @@ static void mic_stopped(MicStreamStopReason reason, void *ctx) {
   listen_cancel();
   // どこで止まったかを、実機の画面で見分けられるように文を分ける
   if (phone && starting) {
-    listen_to_home("\xe3\x83\x9e\xe3\x82\xa4\xe3\x82\xaf\xe3\x81\xae\xe8\xa8\xb1\xe5\x8f\xaf\xe3\x82\x92\xe7\xa2\xba\xe8\xaa\x8d");
+    listen_to_flow("\xe3\x83\x9e\xe3\x82\xa4\xe3\x82\xaf\xe3\x81\xae\xe8\xa8\xb1\xe5\x8f\xaf\xe3\x82\x92\xe7\xa2\xba\xe8\xaa\x8d");
     // UTF-8: "マイクの許可を確認"
   } else if (phone) {
-    listen_to_home("\xe3\x82\xb9\xe3\x83\x9e\xe3\x83\x9b\xe5\x81\xb4\xe3\x81\xa7\xe4\xb8\xad\xe6\x96\xad");
+    listen_to_flow("\xe3\x82\xb9\xe3\x83\x9e\xe3\x83\x9b\xe5\x81\xb4\xe3\x81\xa7\xe4\xb8\xad\xe6\x96\xad");
     // UTF-8: "スマホ側で中断"
   } else if (reason == MicStreamStopReasonFocusLost) {
-    listen_to_home("\xe9\x80\x9a\xe7\x9f\xa5\xe3\x81\xaa\xe3\x81\xa9\xe3\x81\xa7\xe4\xb8\xad\xe6\x96\xad");
+    listen_to_flow("\xe9\x80\x9a\xe7\x9f\xa5\xe3\x81\xaa\xe3\x81\xa9\xe3\x81\xa7\xe4\xb8\xad\xe6\x96\xad");
     // UTF-8: "通知などで中断"
   } else {
-    listen_to_home("\xe8\x81\x9e\xe3\x81\x8d\xe5\x8f\x96\xe3\x82\x8a\xe3\x81\x8c\xe4\xb8\xad\xe6\x96\xad");
+    listen_to_flow("\xe8\x81\x9e\xe3\x81\x8d\xe5\x8f\x96\xe3\x82\x8a\xe3\x81\x8c\xe4\xb8\xad\xe6\x96\xad");
     // UTF-8: "聞き取りが中断"
   }
 }
@@ -2013,7 +2227,7 @@ static void handle_listen_message(const char *msg) {
   if (strcmp(msg, "end") == 0) {
     if (s_listen != ListenTranscribing) enter_transcribe();
   } else if (strcmp(msg, "nospeech") == 0) {
-    listen_to_home("\xe5\xa3\xb0\xe3\x82\x92\xe8\x81\x9e\xe3\x81\x8d\xe5\x8f\x96\xe3\x82\x8c\xe3\x81\x9a");
+    listen_to_flow("\xe5\xa3\xb0\xe3\x82\x92\xe8\x81\x9e\xe3\x81\x8d\xe5\x8f\x96\xe3\x82\x8c\xe3\x81\x9a");
     // UTF-8: "声を聞き取れず"
   } else if (strncmp(msg, "err:", 4) == 0) {
     stt_fail(msg + 4);
@@ -2033,8 +2247,7 @@ static void listen_select_click(ClickRecognizerRef ref, void *ctx) {
 }
 
 static void listen_back_click(ClickRecognizerRef ref, void *ctx) {
-  set_home_status("");       // 自分でやめたので、前の失敗の文も残さない
-  show_screen(SCREEN_HOME);  // show_screen() が聞き取りを取り消す
+  to_flow("");  // show_screen() が聞き取りを取り消す。自分でやめたので、何も知らせない
 }
 
 static void listen_click_config(void *ctx) {
@@ -2049,7 +2262,7 @@ static void stt_fail_select_click(ClickRecognizerRef ref, void *ctx) {
 
 // 自前の認識が使えないときなので、言い直しは標準の音声入力で開く
 static void stt_fail_back_click(ClickRecognizerRef ref, void *ctx) {
-  show_screen(SCREEN_HOME);
+  to_flow("");
   start_dictation();
 }
 
@@ -2064,12 +2277,19 @@ static void stt_fail_click_config(void *ctx) {
 // するはずだが、音声認識サイクルを繰り返した後に反応しなくなる不具合が実機で
 // 報告されたため、暗黙のデフォルト挙動に頼らず明示的なハンドラを持たせる
 // （MenuLayer + カスタム BACK の定石パターン。参考: Pebble SDK issue の回避策）。
+// BACK は、会話の流れに戻る（アプリは流れから閉じる）。
 static void home_back_click(ClickRecognizerRef r, void *ctx) {
-  window_stack_remove(s_window, true);
+  app_wait_drop();
+  to_flow("");
 }
 
+// 先頭の行で UP を押すと、上にある会話の流れへ戻る
 static void home_up_click(ClickRecognizerRef r, void *ctx) {
-  menu_step(s_home_menu_layer, home_row_count(), -1);
+  if (menu_layer_get_selected_index(s_home_menu_layer).row == 0) {
+    home_back_click(r, ctx);
+  } else {
+    menu_step(s_home_menu_layer, home_row_count(), -1);
+  }
 }
 
 static void home_down_click(ClickRecognizerRef r, void *ctx) {
@@ -2096,22 +2316,22 @@ static void show_screen(Screen screen) {
   s_current_screen = screen;
   hide_all_screens();
 
-  if (screen == SCREEN_HOME || screen == SCREEN_SLOT) {
-    tick_timer_service_subscribe(SECOND_UNIT, tick_handler);
-  } else {
-    tick_timer_service_unsubscribe();
-  }
+  update_tick();
 
   switch (screen) {
+    case SCREEN_FLOW:
+      refresh_flow();
+      layer_set_hidden(s_flow_layer, false);
+      layer_set_hidden(text_layer_get_layer(s_flow_strip_layer), false);
+      window_set_click_config_provider(s_window, flow_click_config);
+      break;
+
     case SCREEN_HOME:
       layer_set_hidden(text_layer_get_layer(s_home_title_layer), false);
-      layer_set_hidden(menu_layer_get_layer(s_home_menu_layer), false);
+      layer_add_child(window_get_root_layer(s_window), menu_layer_get_layer(s_home_menu_layer));
       layer_set_hidden(text_layer_get_layer(s_home_status_layer), false);
       menu_layer_reload_data(s_home_menu_layer);
-      // 常に「話す」を初期選択にし、Select 即発話の起動感を維持する
-      menu_layer_set_selected_index(s_home_menu_layer,
-                                    MenuIndex(0, 0),
-                                    MenuRowAlignTop, false);
+      home_select_item(s_home_selected);  // 流れから来たときは先頭（home_open()）
       window_set_click_config_provider_with_context(
         s_window, home_click_config_provider, s_home_menu_layer);
       break;
@@ -2152,22 +2372,6 @@ static void show_screen(Screen screen) {
       layer_set_hidden(text_layer_get_layer(s_loading_title_layer), false);
       layer_set_hidden(text_layer_get_layer(s_loading_msg_layer), false);
       window_set_click_config_provider(s_window, loading_click_config);
-      break;
-
-    case SCREEN_ANSWER:
-      refresh_answer_screen();
-      layer_set_hidden(text_layer_get_layer(s_answer_title_layer), false);
-      layer_set_hidden(scroll_layer_get_layer(s_answer_scroll_layer), false);
-      layer_set_hidden(text_layer_get_layer(s_answer_hint_layer), false);
-      window_set_click_config_provider(s_window, answer_click_config);
-      break;
-
-    case SCREEN_WEATHER:
-      refresh_weather_screen();
-      layer_set_hidden(text_layer_get_layer(s_answer_title_layer), false);
-      layer_set_hidden(scroll_layer_get_layer(s_answer_scroll_layer), false);
-      layer_set_hidden(text_layer_get_layer(s_answer_hint_layer), false);
-      window_set_click_config_provider(s_window, weather_click_config);
       break;
 
     case SCREEN_SLOT:
@@ -2253,12 +2457,9 @@ static void send_query(void) {
   AppMessageResult result = app_message_outbox_begin(&out);
   if (result != APP_MSG_OK) {
     snprintf(s_status_buf, sizeof(s_status_buf), "send err %d", (int)result);
-    set_home_status(s_status_buf);
-    s_pending_weather = false;
-    show_screen(SCREEN_HOME);
+    to_flow(s_status_buf);
     return;
   }
-  s_pending_home = false;
   dict_write_cstring(out, KEY_QUERY, s_query_buf);
   app_message_outbox_send();
   show_screen(SCREEN_LOADING);
@@ -2272,7 +2473,7 @@ static void send_query(void) {
 // 成功時は作成したスロット番号、失敗時は SET_FULL か SET_FAILED（どちらも負）を返す
 #define SET_FULL   -1  // すでに 1 件ある
 #define SET_FAILED -2  // Wakeup を予約できない
-static int handle_timer_set(int32_t seconds, const char *label, bool set_pending_home) {
+static int handle_timer_set(int32_t seconds, const char *label) {
   for (int i = 0; i < SLOT_COUNT; i++) {
     if (s_slots[i].kind == SLOT_TIMER) {
       set_home_status("\xe3\x82\xbf\xe3\x82\xa4\xe3\x83\x9e\xe3\x83\xbc\xe3\x81\xaf"
@@ -2298,8 +2499,8 @@ static int handle_timer_set(int32_t seconds, const char *label, bool set_pending
   if (schedule_timer_wakeup(idx, seconds)) {
     s->running = 1;
     persist_slot(idx);
-    if (set_pending_home) s_pending_home = true;
     refresh_home_menu();
+    update_tick();
     return idx;
   }
   clear_slot(idx);
@@ -2310,7 +2511,7 @@ static int handle_timer_set(int32_t seconds, const char *label, bool set_pending
 // 同時に保持できる SW は 1 件まで（ADR-022）。音声経由（LLM の
 // start_stopwatch 関数呼び出し）でも同じ制限を適用するため、この関数自身でガードする。
 // 戻り値は handle_timer_set() と同じ
-static int handle_stopwatch_start(const char *label, bool set_pending_home) {
+static int handle_stopwatch_start(const char *label) {
   for (int i = 0; i < SLOT_COUNT; i++) {
     if (s_slots[i].kind == SLOT_STOPWATCH) {
       set_home_status("\xe8\xa8\x88\xe6\xb8\xac\xe3\x81\xaf"
@@ -2335,7 +2536,6 @@ static int handle_stopwatch_start(const char *label, bool set_pending_home) {
     copy_utf8(s->label, label, SLOT_LABEL_SIZE);
   }
   persist_slot(idx);
-  if (set_pending_home) s_pending_home = true;
   refresh_home_menu();
   return idx;
 }
@@ -2404,7 +2604,7 @@ static void speak_watchdog(void *ctx) {
     pcm_player_stop();
     strncpy(s_speak_note, "timeout", sizeof(s_speak_note) - 1);
     s_speak_note[sizeof(s_speak_note) - 1] = '\0';
-    update_speak_hint();
+    refresh_flow_strip();
     DictionaryIterator *it;
     if (app_message_outbox_begin(&it) == APP_MSG_OK) {
       dict_write_cstring(it, KEY_COMMAND, "speak_stop");
@@ -2435,10 +2635,11 @@ static void speak_start(const char *text) {
     s_speak_retry_timer = NULL;
   }
   s_speak_retry_left = SPEAK_RETRY_MAX;
+  s_speak_result = true;
   speak_send(text);
 }
 
-// text は s_hist / s_response_buf / 文字列定数を指すので、やり直すまで内容は変わらない
+// text は s_hist / 文字列定数を指すので、やり直すまで内容は変わらない
 static void speak_send(const char *text) {
   DictionaryIterator *it;
   if (app_message_outbox_begin(&it) != APP_MSG_OK) {
@@ -2448,7 +2649,7 @@ static void speak_send(const char *text) {
       return;
     }
     strncpy(s_speak_note, "err:busy", sizeof(s_speak_note) - 1);
-    update_speak_hint();
+    refresh_flow_strip();
     return;
   }
   s_speak_note[0] = '\0';
@@ -2465,46 +2666,42 @@ static void speak_send(const char *text) {
     s_speak_watch_received = 0;
     s_speak_watchdog = app_timer_register(SPEAK_WATCHDOG_MS, speak_watchdog, NULL);
   }
-  update_speak_hint();
+  refresh_flow_strip();
 }
 
-// ANSWER / WEATHER の下部ヒントに読み上げの状態を出す
-static void update_speak_hint(void) {
-  if (s_current_screen != SCREEN_ANSWER && s_current_screen != SCREEN_WEATHER) return;
+// 流れの下の帯。読み上げの状態、失敗などの文、操作の案内の順に優先する
+static void refresh_flow_strip(void) {
+  if (s_current_screen != SCREEN_FLOW) return;
   const PcmPlayerStats *st = pcm_player_stats();
-  char hint[sizeof(s_speak_hint)];
+  bool speaking = st->state != PcmPlayerIdle;
+  static char text[sizeof(s_flow_note)];
   if (st->state == PcmPlayerBuffering) {
     if (strncmp(s_speak_note, "synth:", 6) == 0) {
-      snprintf(hint, sizeof(hint), "\xe5\x90\x88\xe6\x88\x90\xe4\xb8\xad ""%.20s SEL:""\xe6\xad\xa2\xe3\x82\x81\xe3\x82\x8b", s_speak_note + 6);
-      // UTF-8: "合成中 %s SEL:止める"
+      snprintf(text, sizeof(text), "\xe5\x90\x88\xe6\x88\x90\xe4\xb8\xad %.20s", s_speak_note + 6);  // UTF-8: "合成中 %s"
     } else if (strcmp(s_speak_note, "prep") == 0) {
-      snprintf(hint, sizeof(hint), "\xe6\xba\x96\xe5\x82\x99\xe4\xb8\xad\xe2\x80\xa6 SEL:\xe6\xad\xa2\xe3\x82\x81\xe3\x82\x8b");  // UTF-8: "準備中… SEL:止める"
+      strcpy(text, "\xe6\xba\x96\xe5\x82\x99\xe4\xb8\xad\xe2\x80\xa6");  // UTF-8: "準備中…"
     } else {
-      snprintf(hint, sizeof(hint), "\xe5\x90\x88\xe6\x88\x90\xe4\xb8\xad\xe2\x80\xa6 SEL:\xe6\xad\xa2\xe3\x82\x81\xe3\x82\x8b");  // UTF-8: "合成中… SEL:止める"
+      strcpy(text, "\xe5\x90\x88\xe6\x88\x90\xe4\xb8\xad\xe2\x80\xa6");  // UTF-8: "合成中…"
     }
-  } else if (st->state != PcmPlayerIdle) {
-    if (st->muted) {
-      snprintf(hint, sizeof(hint), "\xe6\xb6\x88\xe9\x9f\xb3\xe4\xb8\xad(\xe6\x9c\xac\xe4\xbd\x93\xe8\xa8\xad\xe5\xae\x9a)");  // UTF-8: "消音中(本体設定)"
-    } else {
-      snprintf(hint, sizeof(hint), "\xe8\xaa\xad\xe3\x81\xbf\xe4\xb8\x8a\xe3\x81\x92\xe4\xb8\xad SEL:\xe6\xad\xa2\xe3\x82\x81\xe3\x82\x8b");  // UTF-8: "読み上げ中 SEL:止める"
-    }
-  } else if (st->failed_open) {
-    snprintf(hint, sizeof(hint), "\xe3\x82\xb9\xe3\x83\x94\xe3\x83\xbc\xe3\x82\xab\xe3\x83\xbc\xe3\x82\x92\xe9\x96\x8b\xe3\x81\x91\xe3\x81\x9a");  // UTF-8: "スピーカーを開けず"
-  } else if (strcmp(s_speak_note, "timeout") == 0) {
-    snprintf(hint, sizeof(hint), "\xe5\xbf\x9c\xe7\xad\x94\xe3\x81\xaa\xe3\x81\x97 SEL:\xe3\x82\x82\xe3\x81\x86\xe4\xb8\x80\xe5\xba\xa6");  // UTF-8: "応答なし SEL:もう一度"
-  } else if (strcmp(s_speak_note, "off") == 0) {
-    snprintf(hint, sizeof(hint), "\xe8\xaa\xad\xe3\x81\xbf\xe4\xb8\x8a\xe3\x81\x92\xe3\x82\xaa\xe3\x83\x95(\xe8\xa8\xad\xe5\xae\x9a)");  // UTF-8: "読み上げオフ(設定)"
-  } else if (strncmp(s_speak_note, "err:", 4) == 0) {
-    snprintf(hint, sizeof(hint), "\xe8\xaa\xad\xe3\x82\x81\xe3\x81\x9a:""%s", s_speak_note + 4);  // UTF-8: "読めず:"
-  } else if (s_current_screen == SCREEN_WEATHER) {
-    snprintf(hint, sizeof(hint), "SEL:\xe8\xaa\xad\xe3\x82\x80 BACK:\xe6\x88\xbb\xe3\x82\x8b");  // UTF-8: "SEL:読む BACK:戻る"
+  } else if (speaking) {
+    strcpy(text, st->muted ? "\xe6\xb6\x88\xe9\x9f\xb3\xe4\xb8\xad(\xe6\x9c\xac\xe4\xbd\x93\xe8\xa8\xad\xe5\xae\x9a)"   // UTF-8: "消音中(本体設定)"
+                           : "\xe8\xaa\xad\xe3\x81\xbf\xe4\xb8\x8a\xe3\x81\x92\xe4\xb8\xad");        // UTF-8: "読み上げ中"
+  } else if (s_flow_note[0]) {
+    strcpy(text, s_flow_note);
+  } else if (s_speak_result && st->failed_open) {
+    strcpy(text, "\xe3\x82\xb9\xe3\x83\x94\xe3\x83\xbc\xe3\x82\xab\xe3\x83\xbc\xe3\x82\x92\xe9\x96\x8b\xe3\x81\x91\xe3\x81\x9a");  // UTF-8: "スピーカーを開けず"
+  } else if (s_speak_result && strcmp(s_speak_note, "timeout") == 0) {
+    strcpy(text, "\xe8\xaa\xad\xe3\x81\xbf\xe4\xb8\x8a\xe3\x81\x92\xe3\x81\xae\xe5\xbf\x9c\xe7\xad\x94\xe3\x81\xaa\xe3\x81\x97");  // UTF-8: "読み上げの応答なし"
+  } else if (s_speak_result && s_speak_asked && strcmp(s_speak_note, "off") == 0) {
+    strcpy(text, "\xe8\xaa\xad\xe3\x81\xbf\xe4\xb8\x8a\xe3\x81\x92\xe3\x82\xaa\xe3\x83\x95(\xe8\xa8\xad\xe5\xae\x9a)");  // UTF-8: "読み上げオフ(設定)"
+  } else if (s_speak_result && strncmp(s_speak_note, "err:", 4) == 0) {
+    snprintf(text, sizeof(text), "\xe8\xaa\xad\xe3\x82\x81\xe3\x81\x9a:%s", s_speak_note + 4);  // UTF-8: "読めず:%s"
   } else {
-    snprintf(hint, sizeof(hint), "SEL:\xe8\xaa\xad\xe3\x82\x80 UP/DN\xe9\x95\xb7:\xe5\x89\x8d\xe5\xbe\x8c");  // UTF-8: "SEL:読む UP/DN長:前後"
+    strcpy(text, "SEL:\xe8\xa9\xb1\xe3\x81\x99");  // UTF-8: "SEL:話す"
   }
-  if (strcmp(hint, s_speak_hint) == 0) return;
-  strncpy(s_speak_hint, hint, sizeof(s_speak_hint) - 1);
-  s_speak_hint[sizeof(s_speak_hint) - 1] = '\0';
-  text_layer_set_text(s_answer_hint_layer, s_speak_hint);
+  text_layer_set_background_color(s_flow_strip_layer, speaking ? GColorCobaltBlue : GColorLightGray);
+  text_layer_set_text_color(s_flow_strip_layer, speaking ? GColorWhite : GColorBlack);
+  text_layer_set_text(s_flow_strip_layer, text);
 }
 
 // 読み上げ中（合成を待つ間も含む）はバックライトを点けたままにする。
@@ -2520,7 +2717,7 @@ static void update_speak_light(void) {
 
 static void pcm_changed(void *ctx) {
   update_speak_light();
-  update_speak_hint();
+  refresh_flow_strip();
 }
 
 static void speak_stop(void) {
@@ -2542,7 +2739,7 @@ static void inbox_received_handler(DictionaryIterator *iter, void *ctx) {
   if (speak_state) {
     strncpy(s_speak_note, speak_state->value->cstring, sizeof(s_speak_note) - 1);
     s_speak_note[sizeof(s_speak_note) - 1] = '\0';
-    update_speak_hint();
+    refresh_flow_strip();
   }
   if (pcm_player_handle_message(iter)) return;
 
@@ -2574,49 +2771,31 @@ static void inbox_received_handler(DictionaryIterator *iter, void *ctx) {
   }
 
   if (timer_tuple) {
-    int slot = handle_timer_set(timer_tuple->value->int32, label, true);
+    int slot = handle_timer_set(timer_tuple->value->int32, label);
     if (tool_tuple) tool_result_send(tool_tuple->value->int32, slot);
   }
 
   if (sw_tuple) {
-    int slot = handle_stopwatch_start(label, true);
+    int slot = handle_stopwatch_start(label);
     if (tool_tuple) tool_result_send(tool_tuple->value->int32, slot);
   }
 
   if (resp_tuple) {
-    copy_utf8(s_response_buf, resp_tuple->value->cstring, RESPONSE_BUF_SIZE);
-    push_history(s_query_buf, s_response_buf);
-    if (s_pending_home) {
-      // タイマー/SW セット時も回答（「5分のタイマーをセットしました」など）を見せて読み上げる。
-      // 戻るとホームで、タイマーの行で状態を確かめられる
-      s_pending_home = false;
-      set_home_status("\xe3\x82\xbb\xe3\x83\x83\xe3\x83\x88\xe5\xae\x8c\xe4\xba\x86");
-      // UTF-8: "セット完了"
-      show_screen(SCREEN_ANSWER);
-      speak_start(s_hist[s_hist_view].a);
-    } else if (s_pending_weather) {
-      s_pending_weather = false;
-      show_screen(SCREEN_WEATHER);
-      speak_start(s_response_buf);
-    } else {
-      show_screen(SCREEN_ANSWER);
-      speak_start(s_hist[s_hist_view].a);
-    }
+    push_history(s_query_buf, resp_tuple->value->cstring);  // 見る位置も、この話に移る
+    vibes_short_pulse();
+    to_flow("");
+    s_speak_asked = false;
+    speak_start(s_hist[s_hist_view].a);
   }
 
   if (status_tuple) {
     const char *status = status_tuple->value->cstring;
     if (strncmp(status, "error:", 6) == 0) {
-      strncpy(s_status_buf, status + 6, sizeof(s_status_buf) - 1);
-      s_status_buf[sizeof(s_status_buf) - 1] = '\0';
-      set_home_status(s_status_buf);
-      s_pending_weather = false;
-      show_screen(SCREEN_HOME);
+      to_flow(status + 6);
     } else if (strcmp(status, "reset_ok") == 0) {
       handle_cleared();
     } else if (strcmp(status, "key_saved") == 0) {
-      set_home_status("APIキー保存完了!");
-      show_screen(SCREEN_HOME);
+      to_flow("API\xe3\x82\xad\xe3\x83\xbc\xe4\xbf\x9d\xe5\xad\x98\xe5\xae\x8c\xe4\xba\x86!");  // UTF-8: "APIキー保存完了!"
     }
   }
 }
@@ -2642,15 +2821,13 @@ static void outbox_failed_handler(DictionaryIterator *iter, AppMessageResult rea
   }
 
   snprintf(s_status_buf, sizeof(s_status_buf), "outbox err %d", (int)reason);
-  set_home_status(s_status_buf);
-  s_pending_weather = false;
-  show_screen(SCREEN_HOME);
+  to_flow(s_status_buf);
 }
 
 // ---------------------------------------------------------------------------
 // Dictation callback
 // ---------------------------------------------------------------------------
-// 標準の音声入力が文字を返さずに終わったとき、HOME の帯に出す文。BACK でやめたのは本人の操作なので、何も出さない
+// 標準の音声入力が文字を返さずに終わったとき、流れの帯に出す文。BACK でやめたのは本人の操作なので、何も出さない
 static const char *dictation_end_text(DictationSessionStatus status) {
   switch (status) {
     case DictationSessionStatusFailureTranscriptionRejected:
@@ -2675,8 +2852,7 @@ static void dictation_session_callback(DictationSession *session,
     copy_utf8(s_query_buf, transcription, QUERY_BUF_SIZE);
     heard_start();
   } else {
-    set_home_status(dictation_end_text(status));
-    show_screen(SCREEN_HOME);
+    to_flow(dictation_end_text(status));
   }
 }
 
@@ -2716,8 +2892,14 @@ static void window_load(Window *window) {
 
   s_icon_weather = gbitmap_create_with_resource(RESOURCE_ID_ICON_WEATHER);
 
-  // ── Home (MenuLayer dashboard) ────────────────────────────────────────────
-  s_home_title_layer = make_title_bar(root, bounds, "WristAgent");
+  // ── Flow (会話の流れ) ─────────────────────────────────────────────────────
+  s_flow_layer = layer_create(GRect(0, 0, bounds.size.w, content_bot));
+  layer_set_update_proc(s_flow_layer, flow_draw);
+  layer_add_child(root, s_flow_layer);
+  s_flow_strip_layer = make_bottom_hint(root, bounds, "");
+
+  // ── Home (機能の一覧) ─────────────────────────────────────────────────────
+  s_home_title_layer = make_title_bar(root, bounds, "\xe6\xa9\x9f\xe8\x83\xbd");  // UTF-8: "機能"
 
   s_home_menu_layer = menu_layer_create(GRect(0, content_top, bounds.size.w, content_h));
   menu_layer_set_callbacks(s_home_menu_layer, NULL, (MenuLayerCallbacks) {
@@ -2726,7 +2908,6 @@ static void window_load(Window *window) {
     .draw_row          = menu_draw_row,
     .select_click      = menu_select_callback,
   });
-  layer_add_child(root, menu_layer_get_layer(s_home_menu_layer));
 
   // MenuLayer 自身の Click Config Provider を一度だけ取得し、以後は
   // home_click_config_provider でラップして使う（BACK ハンドラを補強するため）。
@@ -2745,7 +2926,7 @@ static void window_load(Window *window) {
   // UTF-8: "考え中..."
   layer_add_child(root, text_layer_get_layer(s_loading_msg_layer));
 
-  // ── Answer / Weather (共有レイヤー) ─────────────────────────────────────
+  // ── スクロールできる文の画面 ─────────────────────────────────────────────
   s_answer_title_layer = make_title_bar(root, bounds, "");
 
   GRect answer_scroll_frame = GRect(0, content_top, bounds.size.w, content_h);
@@ -2857,12 +3038,15 @@ static void window_load(Window *window) {
   // UTF-8: "どれかのボタンで停止"
 
   // ── Show initial screen ───────────────────────────────────────────────────
-  show_screen(SCREEN_HOME);
+  to_flow("");
 }
 
 static void window_unload(Window *window) {
   gbitmap_destroy(s_icon_weather);
   s_icon_weather = NULL;
+
+  layer_destroy(s_flow_layer);
+  text_layer_destroy(s_flow_strip_layer);
 
   text_layer_destroy(s_home_title_layer);
   menu_layer_destroy(s_home_menu_layer);
@@ -2901,7 +3085,7 @@ static void window_unload(Window *window) {
 // App init / deinit
 // ---------------------------------------------------------------------------
 // クイック起動の DOWN 長押しで開かれたか。同じアプリをほかのボタンに割り当てても、
-// そちらはこれまでどおりホームから始まる（ADR-052）
+// そちらは会話の流れを開くだけにする（ADR-052）
 static bool launched_by_down_hold(void) {
   return launch_reason() == APP_LAUNCH_QUICK_LAUNCH &&
          launch_button() == BUTTON_ID_DOWN &&
@@ -2910,7 +3094,7 @@ static bool launched_by_down_hold(void) {
 
 static void launch_listen(void *ctx) {
   // 起動の直後にタイマーが満了して ALARM が出ていたら、そちらを優先する
-  if (s_current_screen == SCREEN_HOME) start_listening();
+  if (s_current_screen == SCREEN_FLOW) start_listening();
 }
 
 static void init(void) {
