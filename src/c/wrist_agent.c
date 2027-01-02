@@ -2468,8 +2468,27 @@ static void loading_click_config(void *ctx) {
   window_single_click_subscribe(BUTTON_ID_BACK, loading_back_click);
 }
 
-// 質問は残すので、SELECT で送り直せる
+// 待っていた質問を、答えと一緒に履歴に入れる。見る位置も、この話に移る。
+// タイマーが鳴っていたら画面は替えず、false を返す（止めたら、この話に戻る）
+static bool ask_done(const char *answer, int32_t turn) {
+  push_history(s_query_buf, answer, turn, s_ask_prev);
+  if (s_current_screen == SCREEN_ALARM) {
+    s_ask = AskNone;
+    s_alarm_from_home = false;
+    return false;
+  }
+  vibes_short_pulse();
+  to_flow("");
+  return true;
+}
+
+// 質問は残すので、SELECT で送り直せる。ただし、もう何かをセットしていたら、送り直すと 2 つ目ができてしまう。
+// そのときは失敗にせず、カードを残す（ADR-066）
 static void ask_fail(const char *reason) {
+  if (s_ask == AskWaiting && s_ask_cards[0].kind != SLOT_EMPTY) {
+    ask_done("\xe3\x82\xbb\xe3\x83\x83\xe3\x83\x88\xe3\x81\xaf\xe3\x81\xa7\xe3\x81\x8d\xe3\x81\xbe\xe3\x81\x97\xe3\x81\x9f\xe3\x81\x8c\xe3\x80\x81\xe7\xad\x94\xe3\x81\x88\xe3\x81\xaf\xe5\xb1\x8a\xe3\x81\x8d\xe3\x81\xbe\xe3\x81\x9b\xe3\x82\x93\xe3\x81\xa7\xe3\x81\x97\xe3\x81\x9f\xe3\x80\x82", 0);  // UTF-8: "セットはできましたが、答えは届きませんでした。"
+    return;
+  }
   copy_utf8(s_ask_err, reason, sizeof(s_ask_err));
   s_ask = AskFailed;
   if (s_current_screen != SCREEN_ALARM) show_screen(SCREEN_ASK_FAIL);
@@ -3086,15 +3105,42 @@ static void tool_results_flush(void *ctx) {
   }
 }
 
-static void tool_result_send(int32_t id, int slot) {
+static void tool_result_queue(const char *text) {
   if (s_tool_result_count == TOOL_RESULT_QUEUE) return;
-  char *buf = s_tool_results[s_tool_result_count++];
-  if (slot >= 0) {
-    snprintf(buf, sizeof(s_tool_results[0]), "%d:ok:%d", (int)id, (int)s_slots[slot].duration);
-  } else {
-    snprintf(buf, sizeof(s_tool_results[0]), "%d:%s", (int)id, slot == SET_FULL ? "full" : "fail");
-  }
+  strcpy(s_tool_results[s_tool_result_count++], text);
   if (!s_tool_result_timer) tool_results_flush(NULL);
+}
+
+// 済ませた依頼の番号と、そのときの返事。受け取った合図がスマホに届かないと同じ依頼がもう一度来るので、
+// 2 つ目を作らずに同じ返事をする（ADR-066）
+typedef struct {
+  int32_t id;  // 0 なら空き
+  char    text[sizeof(s_tool_results[0])];
+} ToolDone;
+#define TOOL_DONE_MAX 8
+static ToolDone s_tool_done[TOOL_DONE_MAX];
+static int      s_tool_done_next;
+
+static bool tool_repeated(int32_t id) {
+  for (int i = 0; i < TOOL_DONE_MAX; i++) {
+    if (id != 0 && s_tool_done[i].id == id) {
+      tool_result_queue(s_tool_done[i].text);
+      return true;
+    }
+  }
+  return false;
+}
+
+static void tool_result_send(int32_t id, int slot) {
+  ToolDone *done = &s_tool_done[s_tool_done_next];
+  s_tool_done_next = (s_tool_done_next + 1) % TOOL_DONE_MAX;
+  done->id = id;
+  if (slot >= 0) {
+    snprintf(done->text, sizeof(done->text), "%d:ok:%d", (int)id, (int)s_slots[slot].duration);
+  } else {
+    snprintf(done->text, sizeof(done->text), "%d:%s", (int)id, slot == SET_FULL ? "full" : "fail");
+  }
+  tool_result_queue(done->text);
 }
 
 // ---------------------------------------------------------------------------
@@ -3320,13 +3366,15 @@ static void inbox_received_handler(DictionaryIterator *iter, void *ctx) {
     label = label_tuple->value->cstring;
   }
 
-  if (timer_tuple) {
+  bool repeated = tool_tuple && tool_repeated(tool_tuple->value->int32);
+
+  if (timer_tuple && !repeated) {
     int slot = handle_timer_set(timer_tuple->value->int32, label);
     if (slot >= 0 && s_ask == AskWaiting) card_add(&s_slots[slot]);
     if (tool_tuple) tool_result_send(tool_tuple->value->int32, slot);
   }
 
-  if (sw_tuple) {
+  if (sw_tuple && !repeated) {
     int slot = handle_stopwatch_start(label);
     if (slot >= 0 && s_ask == AskWaiting) card_add(&s_slots[slot]);
     if (tool_tuple) tool_result_send(tool_tuple->value->int32, slot);
@@ -3334,14 +3382,7 @@ static void inbox_received_handler(DictionaryIterator *iter, void *ctx) {
 
   if (resp_tuple && s_ask == AskWaiting) {  // 待つのをやめたあとに届いた答えは捨てる
     Tuple *turn_tuple = dict_find(iter, KEY_TURN);
-    push_history(s_query_buf, resp_tuple->value->cstring,
-                 turn_tuple ? turn_tuple->value->int32 : 0, s_ask_prev);  // 見る位置も、この話に移る
-    if (s_current_screen == SCREEN_ALARM) {  // 止めたら、この答えに戻る
-      s_ask = AskNone;
-      s_alarm_from_home = false;
-    } else {
-      vibes_short_pulse();
-      to_flow("");
+    if (ask_done(resp_tuple->value->cstring, turn_tuple ? turn_tuple->value->int32 : 0)) {
       s_speak_asked = false;
       speak_start(hist(s_hist_view)->a);
     }

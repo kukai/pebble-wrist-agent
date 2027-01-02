@@ -533,7 +533,8 @@ function getWeather(args, cb) {
 // ウォッチにタイマー/SW を頼み、セットできたかの返事を待つ（ADR-057）。
 // cb(state, 秒): state は 'ok' | 'full'（すでに 1 件ある） | 'fail'（予約できない） | 'none'（返事がない）
 var TOOL_RESULT_WAIT_MS = 3000;  // 送り直し（0.5 秒後に 1 回）より長くする
-var toolRequest = 0;
+// ウォッチは同じ番号の依頼を 2 回目には行わない（ADR-066）。スマホ側だけ始め直しても重ならないよう、時刻から始める
+var toolRequest = Math.floor(Date.now() / 1000);
 var toolWaiting = {};            // 番号 -> 返事を受け取る関数
 
 function askWatch(dict, label, cb) {
