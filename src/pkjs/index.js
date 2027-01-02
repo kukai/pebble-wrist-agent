@@ -180,14 +180,19 @@ function readingFor(text) {
 // 句の終わりの は・へ・を を発音どおりに直す（awa-tts はカナを書かれたとおりに読む）。
 // 読みは句ごとに空白で区切らせているので、空白・句読点・末尾の前の は・へ は助詞とみなす。
 // アクセントの印 ' が助詞の後ろに付くこともあるので、印をはさんでも句の終わりとみなす。
+// ただし、句がまるごと「あろは」「はは」（母）なら、終わりの は は助詞ではない（「いろは」は「色は」かもしれないので入れない）。
+var HA_WORD = /^(?:あろは|アロハ|はは|ハハ)$/;
+function spokenHa(phrase) {
+  return HA_WORD.test(phrase.replace(/'/g, '')) ? phrase
+    : phrase.replace(/\u306f('?)$/, '\u308f$1').replace(/\u30cf('?)$/, '\u30ef$1');   // は → わ、ハ → ワ
+}
 var PHRASE_END = "(?='?(?:[\\s\\u3001\\u3002\\uff01\\uff1f!?]|$))";
 function spokenReading(r) {
   return r
     .replace(/[\u2018\u2019\uff07\u00b4`]/g, "'")                           // 全角などの ' をそろえる
     // ー・ん・っ のあとは下がり目にならないので、印を1拍前へ戻す（たいまー' → たいま'ー）
     .replace(/([\u3041-\u3096\u30a1-\u30fa][\u3083\u3085\u3087\u30e3\u30e5\u30e7]?)([\u30fc\u3093\u30f3\u3063\u30c3])'/g, "$1'$2")
-    .replace(new RegExp('\u306f' + PHRASE_END, 'g'), '\u308f')   // は → わ
-    .replace(new RegExp('\u30cf' + PHRASE_END, 'g'), '\u30ef')   // ハ → ワ
+    .replace(/[^\s\u3001\u3002\uff01\uff1f!?]+/g, spokenHa)
     .replace(new RegExp('\u3078' + PHRASE_END, 'g'), '\u3048')   // へ → え
     .replace(new RegExp('\u30d8' + PHRASE_END, 'g'), '\u30a8')   // ヘ → エ
     .replace(/\u3092/g, '\u304a').replace(/\u30f2/g, '\u30aa')           // を・ヲ → お・オ
