@@ -34,6 +34,7 @@
 #define SPEAK_FORMAT        SpeakerPcmFormat_16kHz_16bit  // 8bit の量子化の雑音を避ける（送る量は倍、ADR-044）
 #define SPEAK_VOLUME        50    // 音量の初期値（設定メニューで変更、ADR-038）
 #define SPEAK_VOLUME_STEP   10
+#define CLEAR_TIMEOUT_MS    10000  // 会話の消去で、スマホの返事を待つ上限（ADR-056）
 #define PERSIST_KEY_VOLUME  300
 #define PERSIST_KEY_SPEED   301
 #define PERSIST_KEY_STT     302   // 前回受け取った KEY_STT。起動直後、PKJS の準備前から使う
@@ -208,6 +209,7 @@ typedef enum {
   SCREEN_ALARM,
   SCREEN_SETTINGS,  // 設定の一覧（ADR-055）
   SCREEN_SETTING,   // 一覧で選んだ 1 項目の値。SLOT のレイヤーを使い回す
+  SCREEN_CLEAR,     // 会話を消す前の確認。同上（ADR-056）
 } Screen;
 
 // ---------------------------------------------------------------------------
@@ -319,6 +321,12 @@ static bool      s_pending_weather = false;
 static uint8_t   s_volume = SPEAK_VOLUME;
 static uint8_t   s_speed = SPEAK_SPEED;     // 話す速さ（百分率）
 static bool      s_settings_speed;          // 値の画面が「話す速さ」か（false なら「音量」）
+
+// 会話の消去（ADR-056）
+typedef enum { ClearAsk, ClearWaiting, ClearFailed } ClearState;
+static ClearState s_clear;
+static AppTimer  *s_clear_timer;
+
 static char      s_speak_note[32];    // PKJS からの状態（"prep" / "off" / "err:..."）
 static char      s_speak_hint[48];    // ANSWER / WEATHER の下部ヒント
 
@@ -340,7 +348,7 @@ static void refresh_listen_screen(void);
 static void refresh_transcribe_screen(void);
 static void refresh_stt_fail_screen(void);
 static bool send_command(const char *command);
-static void send_reset_command(void);
+static void refresh_clear_screen(void);
 static void refresh_answer_screen(void);
 static void refresh_weather_screen(void);
 static void refresh_slot_screen(void);
@@ -1421,11 +1429,6 @@ static void answer_select_click(ClickRecognizerRef r, void *ctx) {
   }
 }
 
-static void answer_select_long_click(ClickRecognizerRef r, void *ctx) {
-  send_reset_command();
-  show_screen(SCREEN_HOME);
-}
-
 static void answer_back_click(ClickRecognizerRef r, void *ctx) {
   show_screen(SCREEN_HOME);
 }
@@ -1461,7 +1464,6 @@ static void answer_down_long_click(ClickRecognizerRef r, void *ctx) {
 
 static void answer_click_config(void *ctx) {
   window_single_click_subscribe(BUTTON_ID_SELECT, answer_select_click);
-  window_long_click_subscribe(BUTTON_ID_SELECT, 700, answer_select_long_click, NULL);
   window_single_click_subscribe(BUTTON_ID_BACK, answer_back_click);
   window_single_click_subscribe(BUTTON_ID_UP, answer_up_click);
   window_single_click_subscribe(BUTTON_ID_DOWN, answer_down_click);
@@ -1574,12 +1576,96 @@ static const char *speed_subtitle(void) {
   return buf;
 }
 
+// 会話を消す（ADR-056）。スマホの会話が消えたと返事が来てから、ウォッチの履歴を消す。
+// 先にウォッチだけ消すと、スマホに残った会話が次の質問と一緒に送られる
+static void clear_timer_cancel(void) {
+  if (s_clear_timer) app_timer_cancel(s_clear_timer);
+  s_clear_timer = NULL;
+}
+
+static void clear_set(ClearState state) {
+  clear_timer_cancel();
+  s_clear = state;
+  if (s_current_screen == SCREEN_CLEAR) refresh_clear_screen();
+}
+
+static void clear_timeout(void *ctx) {
+  s_clear_timer = NULL;
+  clear_set(ClearFailed);
+}
+
+// 遅れて届くこともある。スマホ側はもう消えているので、どの画面にいても合わせて消す
+static void handle_cleared(void) {
+  clear_timer_cancel();
+  clear_history();
+  if (s_current_screen == SCREEN_CLEAR || s_current_screen == SCREEN_SETTINGS) {
+    show_screen(SCREEN_SETTINGS);
+  } else if (s_current_screen == SCREEN_ANSWER) {
+    show_screen(SCREEN_HOME);
+  }
+}
+
+static void clear_select_click(ClickRecognizerRef r, void *ctx) {
+  if (s_clear == ClearWaiting) return;
+  if (!connection_service_peek_pebble_app_connection() || !send_command("reset")) {
+    clear_set(ClearFailed);
+    return;
+  }
+  clear_set(ClearWaiting);
+  s_clear_timer = app_timer_register(CLEAR_TIMEOUT_MS, clear_timeout, NULL);
+}
+
+static void clear_back_click(ClickRecognizerRef r, void *ctx) {
+  show_screen(SCREEN_SETTINGS);
+}
+
+static void clear_click_config(void *ctx) {
+  window_single_click_subscribe(BUTTON_ID_SELECT, clear_select_click);
+  window_single_click_subscribe(BUTTON_ID_BACK, clear_back_click);
+}
+
+static void refresh_clear_screen(void) {
+  static char count[8];
+  snprintf(count, sizeof(count), "%d", s_hist_len);
+  text_layer_set_text(s_slot_title_layer, "\xe7\xa2\xba\xe8\xaa\x8d");  // UTF-8: "確認"
+  text_layer_set_text(s_slot_time_layer, count);
+  switch (s_clear) {
+    case ClearAsk:
+      text_layer_set_text(s_slot_sub_layer, "\xe4\xbb\xb6\xe3\x81\xae\xe4\xbc\x9a\xe8\xa9\xb1\xe3\x82\x92\xe6\xb6\x88\xe3\x81\x97\xe3\x81\xbe\xe3\x81\x99\xe3\x81\x8b\xef\xbc\x9f");  // UTF-8: "件の会話を消しますか？"
+      text_layer_set_text(s_slot_hint_layer, "SEL:\xe6\xb6\x88\xe3\x81\x99 BACK:\xe3\x82\x84\xe3\x82\x81\xe3\x82\x8b");  // UTF-8: "SEL:消す BACK:やめる"
+      break;
+    case ClearWaiting:
+      text_layer_set_text(s_slot_sub_layer, "\xe6\xb6\x88\xe3\x81\x97\xe3\x81\xa6\xe3\x81\x84\xe3\x81\xbe\xe3\x81\x99...");  // UTF-8: "消しています..."
+      text_layer_set_text(s_slot_hint_layer, "");
+      break;
+    case ClearFailed:
+      text_layer_set_text(s_slot_sub_layer, "\xe3\x81\xa4\xe3\x81\xaa\xe3\x81\x8c\xe3\x82\x89\xe3\x81\x9a\xe3\x80\x81\xe6\xb6\x88\xe3\x81\x9b\xe3\x81\xbe\xe3\x81\x9b\xe3\x82\x93");  // UTF-8: "つながらず、消せません"
+      text_layer_set_text(s_slot_hint_layer, "SEL:\xe3\x82\x82\xe3\x81\x86\xe4\xb8\x80\xe5\xba\xa6 BACK:\xe6\x88\xbb\xe3\x82\x8b");  // UTF-8: "SEL:もう一度 BACK:戻る"
+      break;
+  }
+}
+
+static void setting_open_clear(void) {
+  if (s_hist_len == 0) return;
+  s_clear = ClearAsk;
+  show_screen(SCREEN_CLEAR);
+}
+
+static const char *clear_subtitle(void) {
+  static char buf[12];
+  if (s_hist_len == 0) return "\xe4\xbc\x9a\xe8\xa9\xb1\xe3\x81\xaa\xe3\x81\x97";  // UTF-8: "会話なし"
+  snprintf(buf, sizeof(buf), "%d\xe4\xbb\xb6", s_hist_len);  // UTF-8: "%d件"
+  return buf;
+}
+
 // 設定の一覧（ADR-055）。項目の追加は配列への追記だけで済む
 static const MenuRow s_settings_rows[] = {
   { "\xe9\x9f\xb3\xe9\x87\x8f", setting_open_volume, volume_subtitle, NULL },
   // UTF-8: "音量"
   { "\xe8\xa9\xb1\xe3\x81\x99\xe9\x80\x9f\xe3\x81\x95", setting_open_speed, speed_subtitle, NULL },
   // UTF-8: "話す速さ"
+  { "\xe4\xbc\x9a\xe8\xa9\xb1\xe3\x82\x92\xe6\xb6\x88\xe3\x81\x99", setting_open_clear, clear_subtitle, NULL },
+  // UTF-8: "会話を消す"
 };
 
 static uint16_t settings_get_num_rows(MenuLayer *menu, uint16_t section, void *ctx) {
@@ -2004,6 +2090,7 @@ static void home_click_config_provider(void *context) {
 static void show_screen(Screen screen) {
   speak_stop();  // 画面が変わったら読み上げを止める（ADR-036）
   if (screen != SCREEN_LISTEN && screen != SCREEN_TRANSCRIBE) listen_cancel();  // 聞き取り中も同じ（ADR-051）
+  if (screen != SCREEN_CLEAR) clear_timer_cancel();
   heard_cancel();  // 聞き取りの確認中に別の画面（タイマー満了など）へ移ったら、送らない（ADR-047）
   s_current_screen = screen;
   hide_all_screens();
@@ -2138,6 +2225,15 @@ static void show_screen(Screen screen) {
       window_set_click_config_provider(s_window, setting_click_config);
       break;
 
+    case SCREEN_CLEAR:
+      refresh_clear_screen();
+      layer_set_hidden(text_layer_get_layer(s_slot_title_layer), false);
+      layer_set_hidden(text_layer_get_layer(s_slot_time_layer), false);
+      layer_set_hidden(text_layer_get_layer(s_slot_sub_layer), false);
+      layer_set_hidden(text_layer_get_layer(s_slot_hint_layer), false);
+      window_set_click_config_provider(s_window, clear_click_config);
+      break;
+
     case SCREEN_ALARM:
       refresh_alarm_screen();
       layer_set_hidden(text_layer_get_layer(s_alarm_title_layer), false);
@@ -2165,15 +2261,6 @@ static void send_query(void) {
   dict_write_cstring(out, KEY_QUERY, s_query_buf);
   app_message_outbox_send();
   show_screen(SCREEN_LOADING);
-}
-
-static void send_reset_command(void) {
-  DictionaryIterator *out;
-  if (app_message_outbox_begin(&out) != APP_MSG_OK) return;
-  dict_write_cstring(out, KEY_COMMAND, "reset");
-  app_message_outbox_send();
-  clear_history();
-  set_home_status("リセット中...");
 }
 
 // ---------------------------------------------------------------------------
@@ -2485,10 +2572,7 @@ static void inbox_received_handler(DictionaryIterator *iter, void *ctx) {
       s_pending_weather = false;
       show_screen(SCREEN_HOME);
     } else if (strcmp(status, "reset_ok") == 0) {
-      clear_history();
-      set_home_status("\xe3\x83\xaa\xe3\x82\xbb\xe3\x83\x83\xe3\x83\x88\xe5\xae\x8c\xe4\xba\x86");
-      // UTF-8: "リセット完了"
-      show_screen(SCREEN_HOME);
+      handle_cleared();
     } else if (strcmp(status, "key_saved") == 0) {
       set_home_status("APIキー保存完了!");
       show_screen(SCREEN_HOME);
@@ -2506,6 +2590,10 @@ static void outbox_failed_handler(DictionaryIterator *iter, AppMessageResult rea
   Tuple *cmd = dict_find(iter, KEY_COMMAND);
   if (cmd && strcmp(cmd->value->cstring, "speak_stop") == 0) return;
   if (cmd && strcmp(cmd->value->cstring, "listen_cancel") == 0) return;
+  if (cmd && strcmp(cmd->value->cstring, "reset") == 0) {
+    if (s_clear == ClearWaiting) clear_set(ClearFailed);
+    return;
+  }
   if (cmd && strncmp(cmd->value->cstring, "open_app:", 9) == 0) {
     if (app_failed()) app_no_phone();
     return;
