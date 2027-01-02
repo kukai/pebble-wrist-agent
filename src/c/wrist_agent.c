@@ -1330,9 +1330,11 @@ static void talk_from_view(void) {
   start_listening();
 }
 
-// どこを見ていても話せる。読み上げ中なら、止めて聞く
+// どこを見ていても話せる。読み上げ中（合成中も）は止めるだけで、もう一度押すと話す（ADR-064）
 static void flow_select_click(ClickRecognizerRef r, void *ctx) {
-  speak_stop();
+  bool speaking = pcm_player_stats()->state != PcmPlayerIdle;
+  speak_stop();  // 読み上げの頼み直しを待っているときも、ここでやめる
+  if (speaking) return;
   s_flow_note[0] = '\0';
   talk_from_view();
 }
