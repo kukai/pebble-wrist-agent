@@ -889,6 +889,7 @@ Pebble.addEventListener('appmessage', function(e) {
   }
 
   if (command === 'reset') {
+    pendingQuestion = null;  // 待っている答えが、消したあとの会話に入らないように
     turns.clear();
     sendStatus('reset_ok');
   }

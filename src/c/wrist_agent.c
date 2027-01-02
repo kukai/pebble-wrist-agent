@@ -2372,7 +2372,10 @@ static void refresh_clear_screen(void) {
   text_layer_set_text(s_slot_time_layer, count);
   switch (s_clear) {
     case ClearAsk:
-      text_layer_set_text(s_slot_sub_layer, "\xe4\xbb\xb6\xe3\x81\xae\xe4\xbc\x9a\xe8\xa9\xb1\xe3\x82\x92\xe6\xb6\x88\xe3\x81\x97\xe3\x81\xbe\xe3\x81\x99\xe3\x81\x8b\xef\xbc\x9f");  // UTF-8: "件の会話を消しますか？"
+      // ウォッチに 1 件もなくても、スマホには残っていることがある（アプリを入れ直したあとなど）
+      text_layer_set_text(s_slot_sub_layer, s_hist_len > 0
+        ? "\xe4\xbb\xb6\xe3\x81\xae\xe4\xbc\x9a\xe8\xa9\xb1\xe3\x82\x92\xe6\xb6\x88\xe3\x81\x97\xe3\x81\xbe\xe3\x81\x99\xe3\x81\x8b\xef\xbc\x9f"   // UTF-8: "件の会話を消しますか？"
+        : "\xe3\x82\xb9\xe3\x83\x9e\xe3\x83\x9b\xe3\x81\xae\xe5\x88\x86\xe3\x82\x82\xe6\xb6\x88\xe3\x81\x97\xe3\x81\xbe\xe3\x81\x99\xe3\x81\x8b");  // UTF-8: "スマホの分も消しますか"
       text_layer_set_text(s_slot_hint_layer, "SEL:\xe6\xb6\x88\xe3\x81\x99 BACK:\xe3\x82\x84\xe3\x82\x81\xe3\x82\x8b");  // UTF-8: "SEL:消す BACK:やめる"
       break;
     case ClearWaiting:
@@ -2387,7 +2390,6 @@ static void refresh_clear_screen(void) {
 }
 
 static void setting_open_clear(void) {
-  if (s_hist_len == 0) return;
   s_clear = ClearAsk;
   show_screen(SCREEN_CLEAR);
 }
