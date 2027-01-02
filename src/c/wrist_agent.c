@@ -3863,6 +3863,7 @@ static void init(void) {
     .key_end    = KEY_PCM_END,
     .key_credit = KEY_PCM_CREDIT,
     .key_rx     = KEY_PCM_RX,
+    .chunk_max  = s_inbox_size - PCM_DICT_OVERHEAD,
     .volume     = s_volume,
     .on_change  = pcm_changed,
   });

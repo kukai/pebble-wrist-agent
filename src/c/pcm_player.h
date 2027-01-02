@@ -2,8 +2,8 @@
 //
 // Brought over from a separate test app (Speaker Test).
 // It owns a ring buffer, feeds speaker_stream_write() from a timer, starts the
-// speaker once PCM_PLAYER_PREBUFFER_MS of audio is buffered (the speaker's own
-// stream buffer is only 8 KB), and grants the phone credit as space frees up.
+// speaker once PCM_PLAYER_PREBUFFER_MS of audio is buffered, or the ring has no room
+// for one more chunk (the speaker's own stream buffer is only 8 KB), and grants the phone credit as space frees up.
 //
 // The app keeps its own AppMessage handlers and forwards each received
 // dictionary to pcm_player_handle_message(). Keys are passed in at init, so
@@ -21,6 +21,7 @@ typedef struct {
   uint32_t key_end;     // phone -> watch: any value, no more chunks
   uint32_t key_credit;  // watch -> phone: uint32, extra bytes the phone may send
   uint32_t key_rx;      // watch -> phone: uint32, bytes received so far (0 = not used)
+  uint32_t chunk_max;   // most bytes of audio the phone puts in one message
   uint8_t volume;       // 0-100, scaled by the user's speaker volume setting
   void (*on_change)(void *ctx);  // state or numbers changed (UI refresh)
   void *ctx;

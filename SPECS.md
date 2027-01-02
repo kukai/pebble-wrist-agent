@@ -794,7 +794,7 @@ UUID 変更後は設定 UI からキーを再入力すること（ADR-012 参照
 - 実装: `src/pkjs/awa_tts.js`（取得・保存・合成・高さと速さ）、`src/pkjs/speech_text.js`（文の区切り・絵文字・PCM への変換）、
   `src/pkjs/accent_dict.js`（アクセント表、`tools/accent/gen_dict.py` で生成）、`src/pkjs/pcm_sender.js`
   （`stream`/`append`/`end` で文ごとに送る）。
-- ウォッチ（`src/c/pcm_player.c`）は 32 KB のリングバッファに受け、1 秒ためてから
+- ウォッチ（`src/c/pcm_player.c`）は 32 KB のリングバッファに受け、1 秒たまるか、次のチャンクが入る空きがなくなったら
   `speaker_stream_*` で鳴らす。形式 16 kHz・16 bit・モノラル、音量 50（本体設定との積）（ADR-044）。
 - 読み上げ中（合成を待つ間も）はバックライトを点けたままにし、終わったら自動に戻す。
 - オフ・用意できない・合成に失敗したときは `KEY_PCM_END` だけを送り、鳴らさず文字だけ。
