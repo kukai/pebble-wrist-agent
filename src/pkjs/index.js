@@ -1,4 +1,4 @@
-// WristAgent companion JS - OpenAI API integration and conversation history management
+// WristAgent companion JS - OpenAI API integration
 
 var KEY_QUERY           = 0;
 var KEY_RESPONSE        = 1;
@@ -28,6 +28,8 @@ var KEY_APPS            = 20;   // phone -> watch: 機能の一覧に出すア�
 var KEY_APP_STATUS      = 21;   // phone -> watch: 開けなかったときに出す文
 // タイマー/SW をセットできたかの確認（ADR-057）
 var KEY_TOOL_RESULT     = 22;   // phone -> watch: 依頼の番号。watch -> phone: '<番号>:ok:<秒>' | '<番号>:full' | '<番号>:fail'
+// どの話の続きか（ADR-061）
+var KEY_TURN            = 23;   // watch -> phone: 続ける話の番号（0 なら新しい話）。phone -> watch: 新しいやり取りの番号
 
 // 音声合成は PKJS の中の awa-tts（ADR-044、SPECS.md 12 章）。オン・オフは設定ページ（既定はオン）。
 var SPEAK_SETTING = 'speak_enabled';  // '0' ならオフ。未設定はオン
@@ -44,14 +46,16 @@ var awaTts = require('./awa_tts');
 var openApp = require('./open_app');
 var stt = require('./stt');
 var speechText = require('./speech_text');
+var turns = require('./turns').createTurns(localStorage, Date.now);
 var createSender = require('./pcm_sender').createSender;
 var pcmSender = createSender({ Total: KEY_PCM_TOTAL, Chunk: KEY_PCM_CHUNK, End: KEY_PCM_END });
 var lastAnswer = '';     // ウォッチに最後に送った回答（読み上げる文）
 var lastReading = '';    // その回答のひらがなの読み（LLMが「よみ:」の行で返す。' はアクセント）
 var speakRequest = 0;    // 要求ごとに増やし、古い応答を捨てる
 
-var conversationHistory = [
-  { role: 'system', content: 'You are a helpful assistant on a smartwatch. Answer concisely in plain text. Do not use emoji or Markdown.' +
+var INSTRUCTIONS = 'You are a helpful assistant on a smartwatch. Answer concisely in plain text. Do not use emoji or Markdown.' +
+    ' The user may be continuing the conversation given before the question, or may have moved on to something else:' +
+    ' use the earlier turns only when they bear on the question, and never bring up unrelated ones.' +
     ' Use web search only when the answer depends on recent or changing facts (news, prices, opening hours, results,' +
     ' releases) or when the user asks you to look something up; for weather always use get_weather instead.' +
     ' After searching, answer in at most three short sentences.' +
@@ -65,37 +69,7 @@ var conversationHistory = [
     ' Always add that line, also when you answer after using a tool. Put nothing after that line. Example:\n' +
     '今日は東京へ行きます。最高気温は12℃です。傘はいりますか？5分のタイマーをセットしました。\n' +
     "よみ: きょ'うは とうきょうへ いきま'す。さいこうき'おんは じゅうに'どです。か'さは いりま'すか？" +
-    "ご'ふんの た'いまーを せ'っと しま'した。" }
-];
-var MAX_HISTORY = 10;
-
-// ES5互換: findIndex の代替
-function firstNonSystemIndex() {
-  for (var i = 0; i < conversationHistory.length; i++) {
-    if (conversationHistory[i].role !== 'system') return i;
-  }
-  return -1;
-}
-
-function countNonSystem() {
-  var n = 0;
-  for (var i = 0; i < conversationHistory.length; i++) {
-    if (conversationHistory[i].role !== 'system') n++;
-  }
-  return n;
-}
-
-// phase は回答に付いてきたときだけ残す（次の問い合わせで落とすと質が下がりうる、と公式の説明にある）
-function addToHistory(role, content, phase) {
-  var message = { role: role, content: content };
-  if (phase) message.phase = phase;
-  conversationHistory.push(message);
-  while (countNonSystem() > MAX_HISTORY) {
-    var idx = firstNonSystemIndex();
-    if (idx === -1) break;
-    conversationHistory.splice(idx, 1);
-  }
-}
+    "ご'ふんの た'いまーを せ'っと しま'した。";
 
 // onFail は、送り直しても届かなかったときに呼ぶ（省ける）
 function sendWithRetry(dict, label, onFail) {
@@ -193,23 +167,9 @@ function withSources(text, urls) {
   return text + '…' + line;
 }
 
-// 表示した回答ごとの読み。会話履歴から読み上げるときにも使う（ウォッチの履歴は5件まで）。
-var readings = [];
-function rememberReading(text, reading) {
-  if (!reading) return;
-  readings.push({ text: text, reading: reading });
-  while (readings.length > 10) readings.shift();
-}
 function readingFor(text) {
-  for (var i = readings.length - 1; i >= 0; i--) {
-    if (readings[i].text === text) return readings[i].reading;
-  }
   // ウォッチの履歴は回答を 511 バイトで切る。切られた長さのときだけ、同じ回答の頭なら同じ読みを使う
-  if (!text || utf8Length(text) < 480) return '';
-  for (var j = readings.length - 1; j >= 0; j--) {
-    if (readings[j].text.indexOf(text) === 0) return readings[j].reading;
-  }
-  return '';
+  return text ? turns.readingFor(text, utf8Length(text) >= 480) : '';
 }
 
 // 句の終わりの は・へ・を を発音どおりに直す（awa-tts はカナを書かれたとおりに読む）。
@@ -269,7 +229,7 @@ function markEnding(phrase) {
   return phrase;
 }
 
-function sendResponse(text, reading) {
+function sendResponse(question, answer, phase, text, reading) {
   var dict = {};
   // LLM が読みに数字や記号を残すこともあるので、かなにしてから、かな以外を落とす
   lastReading = spokenReading(awaTts.numbersToKana(speechText.spoken(reading || '')))
@@ -277,7 +237,10 @@ function sendResponse(text, reading) {
   // 絵文字はウォッチの字体で豆腐になり、awa-tts も読めないので送る前に除く（ADR-040）
   lastAnswer = speechText.stripEmoji(text).replace(/\u2103/g, '度').substring(0, ANSWER_MAX_CHARS);
   dict[KEY_RESPONSE] = lastAnswer;
-  rememberReading(lastAnswer, lastReading);
+  // 会話には「よみ:」の行も残す（モデルが前の回答を見て読みの行を省くようにならないよう）
+  dict[KEY_TURN] = turns.add({
+    prev: question.prev, q: question.text, a: answer, phase: phase, shown: lastAnswer, reading: lastReading
+  });
   sendWithRetry(dict, 'response');
 }
 
@@ -663,7 +626,7 @@ function executeToolCalls(question, calls, apiKey, extraItems, round, searchesLe
 function buildInstructions() {
   var now = new Date();
   var days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-  return conversationHistory[0].content +
+  return INSTRUCTIONS +
     ' Today is ' + localDateStr(now) + ' (' + days[now.getDay()] + ').';
 }
 
@@ -696,24 +659,17 @@ function readOutput(output) {
   return result;
 }
 
-// 答えを待っている質問（conversationHistory の要素）。なければ null。
+// 答えを待っている質問 { text, prev }。なければ null。答えが出たときだけ turns に残す。
 // ウォッチで待つのをやめたり、次の質問が来たりしたら入れ替わるので、前の質問の続きはそこで止まる（ADR-059）
 var pendingQuestion = null;
 
-// 待っている質問をやめる。答えのない質問が会話に残ると、次の質問と一緒に答えようとする
-function dropQuestion() {
-  var idx = conversationHistory.indexOf(pendingQuestion);
-  if (idx > 0) conversationHistory.splice(idx, 1);
-  pendingQuestion = null;
-}
-
 function failQuestion(question, reason) {
   if (question !== pendingQuestion) return;
-  dropQuestion();
+  pendingQuestion = null;
   sendStatus('error:' + reason);
 }
 
-// conversationHistory + 今回のツール往復（extraItems）を送る。
+// 続ける話（turns）+ 質問 + 今回のツール往復（extraItems）を送る。
 // ツールの往復は履歴に残さない（トリムで呼び出しと結果のペアが壊れるのを防ぐ）。
 function runResponse(question, apiKey, extraItems, round, searchesLeft) {
   if (question !== pendingQuestion) return;
@@ -723,7 +679,7 @@ function runResponse(question, apiKey, extraItems, round, searchesLeft) {
     max_output_tokens: 800,         // 回答とその読み、検索の言葉、出典のリンク
     store: false,                   // 省くと、会話が OpenAI に 30 日以上残る
     instructions: buildInstructions(),
-    input: conversationHistory.slice(1).concat(extraItems),
+    input: turns.messages(question.prev).concat([{ role: 'user', content: question.text }], extraItems),
     tools: OPENAI_TOOLS
   };
   if (searchesLeft > 0) {
@@ -768,10 +724,8 @@ function runResponse(question, apiKey, extraItems, round, searchesLeft) {
           failQuestion(question, '答えが空でした');
           return;
         }
-        // 履歴には「よみ:」の行も残す（モデルが前の回答を見て読みの行を省くようにならないよう）
         pendingQuestion = null;
-        addToHistory('assistant', answer, out.phase);
-        sendResponse(withSources(parts.text, out.urls), parts.reading);
+        sendResponse(question, answer, out.phase, withSources(parts.text, out.urls), parts.reading);
       } catch (err) {
         console.log('[WA] parse error: ' + err);
         failQuestion(question, '答えを読めませんでした');
@@ -860,10 +814,10 @@ Pebble.addEventListener('audiostreamstart', function() { listener.start(); });
 Pebble.addEventListener('audiostream', function(e) { listener.audio(e.data); });
 Pebble.addEventListener('audiostreamstop', function() { listener.streamStopped(); });
 
-function handleQuery(text) {
+function handleQuery(text, prev) {
   console.log('[WA] handleQuery len=' + text.length);
 
-  dropQuestion();  // 前の質問の答えは、もう待っていない
+  pendingQuestion = null;  // 前の質問の答えは、もう待っていない
   var apiKey = localStorage.getItem('openai_api_key');
   console.log('[WA] ls_key=' + (apiKey ? apiKey.substring(0, 7) + '...' : 'null'));
   if (!apiKey) {
@@ -872,8 +826,7 @@ function handleQuery(text) {
   }
   console.log('[WA] using key prefix: ' + apiKey.substring(0, 7));
 
-  addToHistory('user', text);
-  pendingQuestion = conversationHistory[conversationHistory.length - 1];
+  pendingQuestion = { text: text, prev: prev };
   runResponse(pendingQuestion, apiKey, [], 0, MAX_WEB_SEARCHES);
 }
 
@@ -912,7 +865,7 @@ Pebble.addEventListener('appmessage', function(e) {
     stopSpeak();
   }
 
-  if (command === 'ask_cancel') dropQuestion();
+  if (command === 'ask_cancel') pendingQuestion = null;
   if (command === 'listen_cancel') listener.cancel();
   if (command === 'listen_end') listener.end();
   if (command === 'listen_retry') listener.retry();
@@ -922,11 +875,11 @@ Pebble.addEventListener('appmessage', function(e) {
   if (toolResult !== undefined) handleToolResult(toolResult);
 
   if (query !== undefined) {
-    handleQuery(String(query));
+    handleQuery(String(query), payloadValue(payload, KEY_TURN, 'KEY_TURN') || 0);
   }
 
   if (command === 'reset') {
-    conversationHistory = [conversationHistory[0]];
+    turns.clear();
     sendStatus('reset_ok');
   }
 

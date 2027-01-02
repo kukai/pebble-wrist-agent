@@ -74,7 +74,8 @@
     "KEY_HEARD": 19,
     "KEY_APPS": 20,
     "KEY_APP_STATUS": 21,
-    "KEY_TOOL_RESULT": 22
+    "KEY_TOOL_RESULT": 22,
+    "KEY_TURN": 23
   },
   "resources": {
     "media": [
