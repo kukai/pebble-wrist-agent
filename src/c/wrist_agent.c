@@ -37,6 +37,7 @@
 #define SPEAK_FORMAT        SpeakerPcmFormat_16kHz_16bit  // 8bit の量子化の雑音を避ける（送る量は倍、ADR-044）
 #define SPEAK_VOLUME        50    // 音量の初期値（設定メニューで変更、ADR-038）
 #define SPEAK_VOLUME_STEP   10
+#define ASK_TIMEOUT_MS      150000 // 答えを待つ上限。PKJS がいちばん長くかかるとき（問い合わせ 3 回とツール 2 回）より長い（ADR-067）
 #define CLEAR_TIMEOUT_MS    10000  // 会話の消去で、スマホの返事を待つ上限（ADR-056）
 #define PERSIST_KEY_VOLUME  300
 #define PERSIST_KEY_SPEED   301
@@ -360,6 +361,7 @@ static char        s_stt_err[96];
 // 質問の行き先（ADR-059）。タイマーの満了で画面が替わっても覚えておく
 typedef enum { AskNone, AskWaiting, AskFailed } AskState;
 static AskState    s_ask;
+static AppTimer   *s_ask_timer;     // 答えを待つ上限（ADR-067）
 static int32_t     s_ask_prev;      // どの番号の続きとして話しているか。0 なら新しい話（ADR-061）
 static char        s_ask_err[128];  // 答えをもらえなかった理由
 static Card        s_ask_cards[CARD_MAX];  // 待っている間にセットされたもの。答えが届いたら履歴に入れる
@@ -2494,6 +2496,19 @@ static void ask_fail(const char *reason) {
   if (s_current_screen != SCREEN_ALARM) show_screen(SCREEN_ASK_FAIL);
 }
 
+static void ask_timer_cancel(void) {
+  if (s_ask_timer) app_timer_cancel(s_ask_timer);
+  s_ask_timer = NULL;
+}
+
+// スマホから答えも失敗も届かない（Pebble アプリが止まった、答えの送信だけが失敗した、など）
+static void ask_timeout(void *ctx) {
+  s_ask_timer = NULL;
+  if (s_ask != AskWaiting) return;  // もう答えが出たか、待つのをやめた
+  send_command("ask_cancel");
+  ask_fail("\xe3\x82\xb9\xe3\x83\x9e\xe3\x83\x9b\xe3\x81\x8b\xe3\x82\x89\xe8\xbf\x94\xe4\xba\x8b\xe3\x81\x8c\xe3\x81\x82\xe3\x82\x8a\xe3\x81\xbe\xe3\x81\x9b\xe3\x82\x93");  // UTF-8: "スマホから返事がありません"
+}
+
 static void ask_fail_select_click(ClickRecognizerRef r, void *ctx) {
   send_query();
 }
@@ -3003,6 +3018,8 @@ static void send_query(void) {
     return;
   }
   s_ask = AskWaiting;
+  ask_timer_cancel();
+  s_ask_timer = app_timer_register(ASK_TIMEOUT_MS, ask_timeout, NULL);
   memset(s_ask_cards, 0, sizeof(s_ask_cards));
   show_screen(SCREEN_LOADING);
 }
@@ -3755,6 +3772,7 @@ static void init(void) {
 
 static void deinit(void) {
   listen_cancel();
+  ask_timer_cancel();
   if (s_phone_timer) app_timer_cancel(s_phone_timer);
   app_wait_end(NULL);
   pcm_player_deinit();
