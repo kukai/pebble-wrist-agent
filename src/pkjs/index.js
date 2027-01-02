@@ -378,7 +378,8 @@ var OPENAI_TOOLS = [
     type: 'function',
     name: 'set_timer',
     description: 'Set a countdown timer on the smartwatch. ' +
-      'Use this when the user asks for a timer, e.g. "12分タイマーして".',
+      'Use this when the user asks for a timer, e.g. "12分タイマーして". ' +
+      'Call it once per timer. The watch can hold up to 3 timers at a time.',
     parameters: {
       type: 'object',
       properties: {
@@ -557,8 +558,11 @@ function handleToolResult(text) {
 // セットできなかったときに、モデルへ返す理由。kind は 'timer' か 'stopwatch'
 function notSet(kind, state) {
   var reason = {
-    full: 'The watch already has a ' + kind + ' and can hold only one. The existing one is unchanged. ' +
-      'Tell the user it was not set, and to reset the current one on the watch first.',
+    full: kind === 'timer'
+      ? 'The watch already has 3 timers and can hold no more. The existing ones are unchanged. ' +
+        'Tell the user it was not set, and to reset one of them on the watch first.'
+      : 'The watch already has a stopwatch and can hold only one. The existing one is unchanged. ' +
+        'Tell the user it was not set, and to reset the current one on the watch first.',
     fail: 'The watch could not schedule it. Tell the user it was not set.',
     none: 'The watch did not confirm. Tell the user you could not confirm it, and to check the watch.'
   }[state];
