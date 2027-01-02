@@ -85,12 +85,13 @@
 // ---------------------------------------------------------------------------
 // Timer / stopwatch slots (persisted)
 // ---------------------------------------------------------------------------
-// タイマー・SW とも同時に保持できるのは 1 件まで（ADR-022）。スロット自体は
-// 種別ごとに 1 つずつ、計 2 件で足りる。
-#define SLOT_COUNT            2
+// 同時に使えるのは、タイマー 3 つとストップウォッチ 1 つ（ADR-063）
+#define TIMER_MAX             3
+#define SLOT_COUNT            (TIMER_MAX + 1)
 #define SLOT_LABEL_SIZE       24
 #define PERSIST_KEY_SLOT_BASE 100
 #define TIMER_MIN_SECONDS     30   // Wakeup API rejects reservations < 30 s
+#define WAKEUP_GAP_S          60   // 1 つのアプリの Wakeup は、この秒数より近づけて予約できない
 #define WAKEUP_RETRY_MAX      8
 #define WAKEUP_RETRY_SHIFT_S  5    // shift on exclusion-window collision
 // SW の Lap 履歴。上限を超えたら最古を捨てて詰める（HIST_CAP と同じ考え方）。
@@ -189,7 +190,8 @@ static void menu_item_stopwatch(void);
 static void menu_item_weather(void);
 static void menu_item_settings(void);
 static const char *settings_row_subtitle(void);
-static const char *timer_row_subtitle(void);
+static const char *new_timer_row_subtitle(void);
+static const char *slot_subtitle(int idx);
 static const char *stopwatch_row_subtitle(void);
 static const char *no_subtitle(void);
 
@@ -202,6 +204,7 @@ enum {
   HOME_ITEM_STOPWATCH,
   HOME_ITEM_SETTINGS,
   HOME_ITEM_APP,
+  HOME_ITEM_SLOT = 32,  // +スロット番号。セットしたタイマー
 };
 #define HOME_ITEM_NONE 0xFF
 
@@ -210,7 +213,7 @@ static const MenuRow s_home_rows[] = {
   { "\xe5\xa4\xa9\xe6\xb0\x97", menu_item_weather, no_subtitle, &s_icon_weather },
   // UTF-8: "天気"
   [HOME_ITEM_TIMER] =
-  { "\xe3\x82\xbf\xe3\x82\xa4\xe3\x83\x9e\xe3\x83\xbc", menu_item_timer, timer_row_subtitle, NULL },
+  { "\xe3\x82\xbf\xe3\x82\xa4\xe3\x83\x9e\xe3\x83\xbc", menu_item_timer, new_timer_row_subtitle, NULL },
   // UTF-8: "タイマー"
   [HOME_ITEM_STOPWATCH] =
   { "\xe3\x82\xb9\xe3\x83\x88\xe3\x83\x83\xe3\x83\x97\xe3\x82\xa6\xe3\x82\xa9\xe3\x83\x83\xe3\x83\x81", menu_item_stopwatch, stopwatch_row_subtitle, NULL },
@@ -310,7 +313,7 @@ static TextLayer   *s_alarm_title_layer;
 static TextLayer   *s_alarm_msg_layer;
 static TextLayer   *s_alarm_hint_layer;
 static AppTimer     *s_alarm_timer;
-static char          s_alarm_label[SLOT_LABEL_SIZE];
+static char          s_alarm_label[(SLOT_LABEL_SIZE + 2) * TIMER_MAX];  // 鳴っているタイマーの名前。続けて終わったら並べる
 static bool          s_alarm_from_home;  // 機能の一覧か、その先の画面を見ているときに鳴った
 #define ALARM_VIBE_INTERVAL_MS 1000
 
@@ -328,7 +331,6 @@ static DictationSession *s_dictation_session;
 static Screen            s_current_screen;
 
 static char      s_query_buf[QUERY_BUF_SIZE];
-static char      s_status_buf[64];
 
 static HistIndex s_hist_index;
 static int       s_hist_len  = 0;
@@ -412,6 +414,14 @@ static bool hist_cards_finish(int place, const Slot *slot);
 // ---------------------------------------------------------------------------
 // Slot helpers
 // ---------------------------------------------------------------------------
+static int timer_count(void) {
+  int count = 0;
+  for (int i = 0; i < SLOT_COUNT; i++) {
+    if (s_slots[i].kind == SLOT_TIMER) count++;
+  }
+  return count;
+}
+
 static int find_free_slot(void) {
   for (int i = 0; i < SLOT_COUNT; i++) {
     if (s_slots[i].kind == SLOT_EMPTY) return i;
@@ -482,6 +492,11 @@ static void slots_load(void) {
     memset(&s_slots[i], 0, sizeof(Slot));
     s_slots[i].wakeup_id = -1;
     if (persist_exists(PERSIST_KEY_SLOT_BASE + i)) {
+      // 102 と 103 には、4 つまで使えた昔の版（ADR-022 より前）の残りがありうる。今の形でなければ捨てる
+      if (i >= 2 && persist_get_size(PERSIST_KEY_SLOT_BASE + i) != (int)sizeof(Slot)) {
+        persist_delete(PERSIST_KEY_SLOT_BASE + i);
+        continue;
+      }
       persist_read_data(PERSIST_KEY_SLOT_BASE + i, &s_slots[i], sizeof(Slot));
       trim_utf8_tail(s_slots[i].label);  // 前の版が末尾を壊して保存したラベル
     }
@@ -531,34 +546,38 @@ static void copy_utf8(char *dst, const char *src, size_t size) {
 // ---------------------------------------------------------------------------
 // Wakeup (timers)
 // ---------------------------------------------------------------------------
-// 排他ウィンドウ衝突 (負値エラー) 時は数秒ずらして再試行する
-// OS への Wakeup 予約のみを行い、実際に予約できた時刻を *out_target に返す
-// （呼び出し元が target_ts を書き換えるかどうかを選べるようにするため。
-// ADR-035）。30秒未満は Wakeup API の制約で30秒にクランプされる。
-static bool schedule_timer_wakeup_only(int idx, int32_t seconds, time_t *out_target) {
-  if (seconds < TIMER_MIN_SECONDS) seconds = TIMER_MIN_SECONDS;
-  time_t target = time(NULL) + seconds;
+// 予約できない（負の値）ときは、数秒ずらしてやり直す
+static WakeupId schedule_wakeup(int idx, time_t *at) {
   for (int attempt = 0; attempt < WAKEUP_RETRY_MAX; attempt++) {
-    WakeupId id = wakeup_schedule(target, idx, true);
-    if (id >= 0) {
-      s_slots[idx].wakeup_id = id;
-      if (out_target) *out_target = target;
-      return true;
-    }
+    WakeupId id = wakeup_schedule(*at, idx, true);
+    if (id >= 0) return id;
     APP_LOG(APP_LOG_LEVEL_WARNING, "wakeup_schedule failed (%d), shifting", (int)id);
-    target += WAKEUP_RETRY_SHIFT_S;
+    *at += WAKEUP_RETRY_SHIFT_S;
   }
-  return false;
+  return -1;
 }
 
-// 新規作成・sanitize 用: target_ts も含めて予約する（従来どおりの挙動。
-// 30秒未満の指定は表示上の残り時間も含めて30秒に切り上げてよい場面
-// でのみ使う）。
-static bool schedule_timer_wakeup(int idx, int32_t seconds) {
-  time_t target;
-  bool ok = schedule_timer_wakeup_only(idx, seconds, &target);
-  if (ok) s_slots[idx].target_ts = target;
-  return ok;
+// 動いているタイマー全部の Wakeup を予約し直す（ADR-063）。1 つのアプリの予約は 1 分より近づけられないので、
+// 早く終わるものから順に入れ、近すぎるものは後ろへずらす。target_ts は変えない。先に終わるもので
+// アプリが開き、そのあとは tick_handler が正しい時刻に鳴らす。30 秒未満の予約もできないので、同じように後ろへずらす
+static void wakeups_plan(void) {
+  wakeup_cancel_all();
+  time_t earliest = time(NULL) + TIMER_MIN_SECONDS;
+  bool done[SLOT_COUNT] = { false };
+  while (true) {
+    int next = -1;
+    for (int i = 0; i < SLOT_COUNT; i++) {
+      if (done[i] || s_slots[i].kind != SLOT_TIMER || !s_slots[i].running) continue;
+      if (next < 0 || s_slots[i].target_ts < s_slots[next].target_ts) next = i;
+    }
+    if (next < 0) return;
+    Slot *s = &s_slots[next];
+    time_t target = s->target_ts > earliest ? s->target_ts : earliest;
+    s->wakeup_id = schedule_wakeup(next, &target);
+    persist_slot(next);
+    earliest = target + WAKEUP_GAP_S;
+    done[next] = true;
+  }
 }
 
 // タイマー満了時のバイブを一定間隔で繰り返す（ユーザーが SCREEN_ALARM で
@@ -590,53 +609,64 @@ static bool screen_is_flow(Screen screen) {
   return screen == SCREEN_FLOW || screen_is_asking(screen);
 }
 
-static void handle_timer_fired(int idx, bool vibrate) {
+static void handle_timer_fired(int idx) {
   if (idx < 0 || idx >= SLOT_COUNT || s_slots[idx].kind != SLOT_TIMER) return;
-  strncpy(s_alarm_label, s_slots[idx].label, SLOT_LABEL_SIZE - 1);
-  s_alarm_label[SLOT_LABEL_SIZE - 1] = '\0';
+  // 鳴っている間に次が終わったら、名前を並べる
+  size_t used = 0;
+  if (s_current_screen == SCREEN_ALARM) {
+    used = strlen(s_alarm_label);
+    snprintf(s_alarm_label + used, sizeof(s_alarm_label) - used, "\xe3\x80\x81");  // UTF-8: "、"
+    used = strlen(s_alarm_label);
+  }
+  if (s_slots[idx].label[0]) {
+    copy_utf8(s_alarm_label + used, s_slots[idx].label, sizeof(s_alarm_label) - used);
+  } else {
+    format_hms(s_alarm_label + used, sizeof(s_alarm_label) - used, s_slots[idx].duration);
+  }
+  trim_utf8_tail(s_alarm_label);
   card_finish(&s_slots[idx]);
   clear_slot(idx);
+  wakeups_plan();
   refresh_home_menu();
-  if (vibrate) {
-    start_alarm_vibration();
-    if (s_current_screen != SCREEN_ALARM) s_alarm_from_home = !screen_is_flow(s_current_screen);
-    show_screen(SCREEN_ALARM);
-  } else {
-    snprintf(s_status_buf, sizeof(s_status_buf),
-             "\xe3\x82\xbf\xe3\x82\xa4\xe3\x83\x9e\xe3\x83\xbc\xe7\xb5\x82\xe4\xba\x86 %s",
-             s_alarm_label[0] ? s_alarm_label : "");
-    // UTF-8: "タイマー終了 <label>"
-    set_home_status(s_status_buf);
-  }
+  stop_alarm_vibration();  // 続けて鳴ったとき、前の繰り返しを残さない
+  start_alarm_vibration();
+  if (s_current_screen != SCREEN_ALARM) s_alarm_from_home = !screen_is_flow(s_current_screen);
+  show_screen(SCREEN_ALARM);
 }
 
 static void wakeup_handler(WakeupId id, int32_t cookie) {
   int idx = (int)cookie;
   if (idx < 0 || idx >= SLOT_COUNT) return;
   if (s_slots[idx].kind != SLOT_TIMER || s_slots[idx].wakeup_id != (int32_t)id) return;
-  handle_timer_fired(idx, true);
+  handle_timer_fired(idx);
+}
+
+// タイマーで起動したとき: 時刻になっているものを全部鳴らす。予約を後ろへずらしたものも、ここに入る
+static void fire_due_timers(void) {
+  time_t now = time(NULL);
+  for (int i = 0; i < SLOT_COUNT; i++) {
+    const Slot *s = &s_slots[i];
+    if (s->kind == SLOT_TIMER && s->running && s->target_ts <= now) handle_timer_fired(i);
+  }
 }
 
 // 起動時: Wakeup が失われた/発火済みのタイマーを整理する
 static void sanitize_slots(void) {
   time_t now = time(NULL);
+  bool lost = false;
   for (int i = 0; i < SLOT_COUNT; i++) {
     Slot *s = &s_slots[i];
     if (s->kind != SLOT_TIMER || !s->running) continue;
-    if (wakeup_query(s->wakeup_id, NULL)) continue;
+    if (wakeup_query(s->wakeup_id, NULL)) continue;  // 時刻が過ぎていれば、tick_handler が鳴らす
     if (now >= s->target_ts) {
       // アプリ外で発火済み (Wakeup 起動経路で通知済みのはず)
       card_finish(s);
       clear_slot(i);
     } else {
-      // 予約が失われている → 残り時間で再スケジュール
-      if (!schedule_timer_wakeup(i, (int32_t)(s->target_ts - now))) {
-        clear_slot(i);
-      } else {
-        persist_slot(i);
-      }
+      lost = true;
     }
   }
+  if (lost) wakeups_plan();
 }
 
 // ---------------------------------------------------------------------------
@@ -1383,10 +1413,6 @@ static void menu_step(MenuLayer *menu, uint16_t rows, int delta) {
   menu_layer_set_selected_index(menu, idx, MenuRowAlignCenter, true);
 }
 
-static uint16_t home_row_count(void) {
-  return ARRAY_LENGTH(s_home_rows) + s_app_count;
-}
-
 static bool slot_kind_running(SlotKind kind) {
   for (int i = 0; i < SLOT_COUNT; i++) {
     if (s_slots[i].kind == kind && s_slots[i].running) return true;
@@ -1394,20 +1420,42 @@ static bool slot_kind_running(SlotKind kind) {
   return false;
 }
 
-// index 番目の行に出す項目。動いているタイマーと SW を先頭に出す。範囲の外は HOME_ITEM_NONE
-static uint8_t home_item(uint16_t index) {
-  uint8_t items[ARRAY_LENGTH(s_home_rows) + APP_MAX];
+// 一覧の項目を、出す順に items へ書き、数を返す（items は NULL でもよい）。動いているタイマー（早く終わる順）と SW を
+// 先頭に、止めたタイマーは「タイマー」の上に出す。「タイマー」は新しくセットする行で、3 つあるときは出さない
+#define HOME_ROW_MAX (ARRAY_LENGTH(s_home_rows) + APP_MAX + TIMER_MAX)
+static uint16_t home_items(uint8_t *out) {
+  uint8_t items[HOME_ROW_MAX];
   uint16_t count = 0;
-  bool timer = slot_kind_running(SLOT_TIMER);
+  for (int i = 0; i < SLOT_COUNT; i++) {
+    if (s_slots[i].kind != SLOT_TIMER || !s_slots[i].running) continue;
+    uint16_t at = count++;
+    for (; at > 0 && s_slots[items[at - 1] - HOME_ITEM_SLOT].target_ts > s_slots[i].target_ts; at--) {
+      items[at] = items[at - 1];
+    }
+    items[at] = HOME_ITEM_SLOT + i;
+  }
   bool stopwatch = slot_kind_running(SLOT_STOPWATCH);
-  if (timer) items[count++] = HOME_ITEM_TIMER;
   if (stopwatch) items[count++] = HOME_ITEM_STOPWATCH;
   items[count++] = HOME_ITEM_WEATHER;
-  if (!timer) items[count++] = HOME_ITEM_TIMER;
+  for (int i = 0; i < SLOT_COUNT; i++) {
+    if (s_slots[i].kind == SLOT_TIMER && !s_slots[i].running) items[count++] = HOME_ITEM_SLOT + i;
+  }
+  if (timer_count() < TIMER_MAX) items[count++] = HOME_ITEM_TIMER;
   if (!stopwatch) items[count++] = HOME_ITEM_STOPWATCH;
   for (int i = 0; i < s_app_count; i++) items[count++] = HOME_ITEM_APP + i;
   items[count++] = HOME_ITEM_SETTINGS;
-  return index < count ? items[index] : HOME_ITEM_NONE;
+  if (out) memcpy(out, items, count);
+  return count;
+}
+
+static uint16_t home_row_count(void) {
+  return home_items(NULL);
+}
+
+// index 番目の行に出す項目。範囲の外は HOME_ITEM_NONE
+static uint8_t home_item(uint16_t index) {
+  uint8_t items[HOME_ROW_MAX];
+  return index < home_items(items) ? items[index] : HOME_ITEM_NONE;
 }
 
 // 項目が別のアプリならそれ。そうでなければ NULL
@@ -1415,8 +1463,16 @@ static const HomeApp *home_app(uint8_t item) {
   return item >= HOME_ITEM_APP && item < HOME_ITEM_APP + s_app_count ? &s_apps[item - HOME_ITEM_APP] : NULL;
 }
 
-// その項目の行を選ぶ。なければ先頭の行
+// 項目がセットしたタイマーなら、そのスロット番号。そうでなければ -1
+static int home_slot(uint8_t item) {
+  int idx = item - HOME_ITEM_SLOT;
+  return idx >= 0 && idx < SLOT_COUNT ? idx : -1;
+}
+
+// その項目の行を選ぶ。なければ先頭の行。終わったか消したタイマーなら「タイマー」の行
 static void home_select_item(uint8_t item) {
+  int slot = home_slot(item);
+  if (slot >= 0 && s_slots[slot].kind != SLOT_TIMER) item = HOME_ITEM_TIMER;
   uint16_t row = 0;
   for (uint16_t i = 0; i < home_row_count(); i++) {
     if (home_item(i) == item) row = i;
@@ -1445,6 +1501,11 @@ static void menu_draw_row(GContext *ctx, const Layer *cell_layer,
     // UTF-8: "アプリを開く"
     return;
   }
+  int slot = home_slot(item);
+  if (slot >= 0) {
+    menu_cell_basic_draw(ctx, cell_layer, s_home_rows[HOME_ITEM_TIMER].title, slot_subtitle(slot), NULL);
+    return;
+  }
   if (item >= ARRAY_LENGTH(s_home_rows)) return;
   const MenuRow *row = &s_home_rows[item];
   GBitmap *icon = row->icon ? *row->icon : NULL;
@@ -1452,8 +1513,7 @@ static void menu_draw_row(GContext *ctx, const Layer *cell_layer,
 }
 
 // ---------------------------------------------------------------------------
-// 行サブタイトル（タイマー/SW は 1 件までなので、あればその状態、なければ
-// "未設定" を表示するだけでよい。行自体は増減しない）
+// 行サブタイトル
 // ---------------------------------------------------------------------------
 static const char *no_subtitle(void) { return NULL; }
 
@@ -1464,21 +1524,15 @@ static const char *settings_row_subtitle(void) {
   return buf;
 }
 
-static const char *slot_kind_row_subtitle(SlotKind kind) {
+// セットしたタイマー/SW の、名前と時間
+static const char *slot_subtitle(int idx) {
   static char buf[48];
-  int idx = -1;
-  for (int i = 0; i < SLOT_COUNT; i++) {
-    if (s_slots[i].kind == kind) { idx = i; break; }
-  }
-  if (idx < 0) {
-    return "\xe6\x9c\xaa\xe8\xa8\xad\xe5\xae\x9a";  // UTF-8: "未設定"
-  }
   Slot *s = &s_slots[idx];
   char tbuf[12];
   format_hms(tbuf, sizeof(tbuf), slot_display_seconds(s));
   const char *paused = "(\xe5\x81\x9c\xe6\xad\xa2)";  // UTF-8: "(停止)"
   char state[32];
-  if (kind == SLOT_STOPWATCH && s->last_lap > 0) {
+  if (s->kind == SLOT_STOPWATCH && s->last_lap > 0) {
     char lbuf[12];
     format_hms(lbuf, sizeof(lbuf), s->last_lap);
     snprintf(state, sizeof(state), "%s%s%s Lap %s",
@@ -1496,12 +1550,17 @@ static const char *slot_kind_row_subtitle(SlotKind kind) {
   return buf;
 }
 
-static const char *timer_row_subtitle(void) {
-  return slot_kind_row_subtitle(SLOT_TIMER);
+// セットしたタイマーには自分の行があるので、この行はいつも新しいタイマー
+static const char *new_timer_row_subtitle(void) {
+  return timer_count() == 0 ? "\xe6\x9c\xaa\xe8\xa8\xad\xe5\xae\x9a"  // UTF-8: "未設定"
+                            : "\xe6\x96\xb0\xe3\x81\x97\xe3\x81\x8f\xe3\x82\xbb\xe3\x83\x83\xe3\x83\x88";  // UTF-8: "新しくセット"
 }
 
 static const char *stopwatch_row_subtitle(void) {
-  return slot_kind_row_subtitle(SLOT_STOPWATCH);
+  for (int i = 0; i < SLOT_COUNT; i++) {
+    if (s_slots[i].kind == SLOT_STOPWATCH) return slot_subtitle(i);
+  }
+  return "\xe6\x9c\xaa\xe8\xa8\xad\xe5\xae\x9a";  // UTF-8: "未設定"
 }
 
 // ---------------------------------------------------------------------------
@@ -1512,25 +1571,19 @@ static void slot_toggle(int idx) {
   Slot *s = &s_slots[idx];
   if (s->kind == SLOT_TIMER) {
     if (s->running) {
-      wakeup_cancel(s->wakeup_id);
-      s->wakeup_id = -1;
       int32_t rem = (int32_t)(s->target_ts - time(NULL));
       s->remaining = rem < 1 ? 1 : rem;
       s->running = 0;
+      s->wakeup_id = -1;
+      wakeups_plan();
     } else {
-      // 残り30秒未満は Wakeup を30秒後にしか予約できないが、表示（target_ts）
-      // まで30秒に巻き戻すと「一時停止→再開で設定時間に戻る」ように見える
-      // バグになる（ADR-035）。表示は常に本当の残り時間を使い、フォア
-      // グラウンド中は tick_handler が正確なタイミングで満了を検知する。
-      // Wakeup 予約自体はバックグラウンド時の保険としてベストエフォートで
-      // 試みる（30秒未満なら実際にはその30秒後に鳴る）。
-      time_t true_target = time(NULL) + s->remaining;
-      time_t wakeup_target;
-      if (schedule_timer_wakeup_only(idx, s->remaining, &wakeup_target)) {
-        s->target_ts = (s->remaining < TIMER_MIN_SECONDS) ? true_target : wakeup_target;
-        s->running = 1;
-      } else {
-        set_home_status("\xe4\xba\x88\xe7\xb4\x84\xe5\xa4\xb1\xe6\x95\x97");  // "予約失敗"
+      // 残りが 30 秒未満でも、表示は本当の残り時間のままにする（ADR-035）
+      s->target_ts = time(NULL) + s->remaining;
+      s->running = 1;
+      wakeups_plan();
+      if (s->wakeup_id < 0) {
+        s->running = 0;
+        set_home_status("\xe4\xba\x88\xe7\xb4\x84\xe5\xa4\xb1\xe6\x95\x97");  // UTF-8: "予約失敗"
       }
     }
   } else if (s->kind == SLOT_STOPWATCH) {
@@ -1565,11 +1618,8 @@ static void slot_lap(int idx) {
 }
 
 static void slot_delete(int idx) {
-  Slot *s = &s_slots[idx];
-  if (s->kind == SLOT_TIMER && s->running && s->wakeup_id >= 0) {
-    wakeup_cancel(s->wakeup_id);
-  }
   clear_slot(idx);
+  wakeups_plan();
   refresh_home_menu();
 }
 
@@ -1819,6 +1869,7 @@ static void tconfirm_select_click(ClickRecognizerRef r, void *ctx) {
   int idx = handle_timer_set(seconds, NULL);
   if (idx >= 0) {
     s_open_slot = idx;
+    s_home_selected = HOME_ITEM_SLOT + idx;  // 一覧に戻ったら、このタイマーを選ぶ
     show_screen(SCREEN_SLOT);
   } else {
     show_screen(SCREEN_HOME);
@@ -1986,16 +2037,8 @@ static void handle_app_status(const char *status) {
   app_wait_end(s_app_status);
 }
 
-// 未設定ならタイマー設定画面(分秒ピッカー)へ、設定済みなら専用ビュー
-// (SCREEN_SLOT) を開く。タイマーは同時に1件までしか保持できない。
+// 新しいタイマーの設定画面（分秒ピッカー）を開く。セットしたタイマーには、一覧に自分の行がある
 static void menu_item_timer(void) {
-  for (int i = 0; i < SLOT_COUNT; i++) {
-    if (s_slots[i].kind == SLOT_TIMER) {
-      s_open_slot = i;
-      show_screen(SCREEN_SLOT);
-      return;
-    }
-  }
   s_open_slot  = -1;  // 新規作成であって既存タイマーの編集ではないことを明示
   s_ts_minutes = TSET_DEFAULT_MINUTES;
   s_ts_seconds = TSET_DEFAULT_SECONDS;
@@ -2062,7 +2105,13 @@ static void menu_select_callback(MenuLayer *menu, MenuIndex *index, void *ctx) {
     return;
   }
   app_wait_drop();
-  if (item < ARRAY_LENGTH(s_home_rows)) s_home_rows[item].callback();
+  int slot = home_slot(item);
+  if (slot >= 0) {
+    s_open_slot = slot;
+    show_screen(SCREEN_SLOT);
+  } else if (item < ARRAY_LENGTH(s_home_rows)) {
+    s_home_rows[item].callback();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2077,7 +2126,7 @@ static void tick_handler(struct tm *tick_time, TimeUnits units_changed) {
   for (int i = 0; i < SLOT_COUNT; i++) {
     Slot *s = &s_slots[i];
     if (s->kind == SLOT_TIMER && s->running && slot_display_seconds(s) <= 0) {
-      handle_timer_fired(i, true);
+      handle_timer_fired(i);
     }
   }
   if (s_current_screen == SCREEN_HOME && s_home_menu_layer) {
@@ -2094,13 +2143,16 @@ static void tick_handler(struct tm *tick_time, TimeUnits units_changed) {
   }
 }
 
-// 流れの画面は、タイマー/SW が動いているときだけ毎秒にする。ほかは時刻のために毎分でよい
+// 流れの画面は、タイマー/SW が動いているときだけ毎秒にする。ほかは時刻のために毎分でよい。
+// それ以外の画面でも、タイマーが動いていれば毎秒にして、正しい時刻に鳴らす（tick_handler の先頭）
 static void update_tick(void) {
   if (s_current_screen == SCREEN_HOME || s_current_screen == SCREEN_SLOT) {
     tick_timer_service_subscribe(SECOND_UNIT, tick_handler);
   } else if (screen_is_flow(s_current_screen)) {
     bool running = slot_kind_running(SLOT_TIMER) || slot_kind_running(SLOT_STOPWATCH);
     tick_timer_service_subscribe(running ? SECOND_UNIT : MINUTE_UNIT, tick_handler);
+  } else if (slot_kind_running(SLOT_TIMER)) {
+    tick_timer_service_subscribe(SECOND_UNIT, tick_handler);
   } else {
     tick_timer_service_unsubscribe();
   }
@@ -2936,26 +2988,16 @@ static void send_query(void) {
 // ---------------------------------------------------------------------------
 // AppMessage receive
 // ---------------------------------------------------------------------------
-// 同時に保持できるタイマーは 1 件まで（ADR-022）。音声経由（LLM の
-// set_timer 関数呼び出し）でも同じ制限を適用するため、この関数自身でガードする。
+// 同時に使えるタイマーは 3 つまで（ADR-063）。声で頼まれたときも同じなので、ここで確かめる。
 // 成功時は作成したスロット番号、失敗時は SET_FULL か SET_FAILED（どちらも負）を返す
-#define SET_FULL   -1  // すでに 1 件ある
+#define SET_FULL   -1  // もう増やせない
 #define SET_FAILED -2  // Wakeup を予約できない
 static int handle_timer_set(int32_t seconds, const char *label) {
-  for (int i = 0; i < SLOT_COUNT; i++) {
-    if (s_slots[i].kind == SLOT_TIMER) {
-      set_home_status("\xe3\x82\xbf\xe3\x82\xa4\xe3\x83\x9e\xe3\x83\xbc\xe3\x81\xaf"
-                      "1\xe3\x81\xa4\xe3\x81\xbe\xe3\x81\xa7");
-      // UTF-8: "タイマーは1つまで"
-      return SET_FULL;
-    }
-  }
-  int idx = find_free_slot();
-  if (idx < 0) {
-    set_home_status("\xe3\x82\xbf\xe3\x82\xa4\xe3\x83\x9e\xe3\x83\xbc\xe6\x9e\xa0"
-                    "\xe6\xba\x80\xe6\x9d\xaf");  // UTF-8: "タイマー枠満杯"
+  if (timer_count() >= TIMER_MAX) {
+    set_home_status("\xe3\x82\xbf\xe3\x82\xa4\xe3\x83\x9e\xe3\x83\xbc\xe3\x81\xaf""3\xe3\x81\xa4\xe3\x81\xbe\xe3\x81\xa7");  // UTF-8: "タイマーは3つまで"
     return SET_FULL;
   }
+  int idx = find_free_slot();  // タイマーが 3 つないので、必ずある
   Slot *s = &s_slots[idx];
   memset(s, 0, sizeof(Slot));
   s->kind      = SLOT_TIMER;
@@ -2965,20 +3007,21 @@ static int handle_timer_set(int32_t seconds, const char *label) {
   if (label) {
     copy_utf8(s->label, label, SLOT_LABEL_SIZE);
   }
-  if (schedule_timer_wakeup(idx, seconds)) {
-    s->running = 1;
-    persist_slot(idx);
+  s->target_ts = time(NULL) + s->duration;
+  s->running   = 1;
+  wakeups_plan();
+  if (s->wakeup_id >= 0) {
     refresh_home_menu();
     update_tick();
     return idx;
   }
   clear_slot(idx);
+  wakeups_plan();
   set_home_status("\xe4\xba\x88\xe7\xb4\x84\xe5\xa4\xb1\xe6\x95\x97");  // "予約失敗"
   return SET_FAILED;
 }
 
-// 同時に保持できる SW は 1 件まで（ADR-022）。音声経由（LLM の
-// start_stopwatch 関数呼び出し）でも同じ制限を適用するため、この関数自身でガードする。
+// 同時に使える SW は 1 つまで（ADR-022）。声で頼まれたときも同じなので、ここで確かめる。
 // 戻り値は handle_timer_set() と同じ
 static int handle_stopwatch_start(const char *label) {
   for (int i = 0; i < SLOT_COUNT; i++) {
@@ -3536,7 +3579,8 @@ static void window_load(Window *window) {
 
   const int alarm_msg_h = 60;
   s_alarm_msg_layer = text_layer_create(
-    GRect(0, content_top + (content_h - alarm_msg_h) / 2, bounds.size.w, alarm_msg_h));
+    GRect(0, content_top + (content_h - alarm_msg_h) / 2, bounds.size.w, alarm_msg_h + 30));
+  // 名前を 3 つ並べても入るように、下へ 1 行ぶん広げる
   text_layer_set_font(s_alarm_msg_layer, fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD));
   text_layer_set_text_alignment(s_alarm_msg_layer, GTextAlignmentCenter);
   layer_add_child(root, text_layer_get_layer(s_alarm_msg_layer));
@@ -3655,11 +3699,7 @@ static void init(void) {
 
   // Wakeup 起動 (タイマー満了) の処理はレイヤー生成後に行う
   if (launch_reason() == APP_LAUNCH_WAKEUP) {
-    WakeupId id;
-    int32_t  cookie;
-    if (wakeup_get_launch_event(&id, &cookie)) {
-      handle_timer_fired((int)cookie, true);
-    }
+    fire_due_timers();
   }
   sanitize_slots();
   refresh_home_menu();
