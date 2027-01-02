@@ -50,6 +50,9 @@ var speakRequest = 0;    // 要求ごとに増やし、古い応答を捨てる
 
 var conversationHistory = [
   { role: 'system', content: 'You are a helpful assistant on a smartwatch. Answer concisely in plain text. Do not use emoji or Markdown.' +
+    ' Use web search only when the answer depends on recent or changing facts (news, prices, opening hours, results,' +
+    ' releases) or when the user asks you to look something up; for weather always use get_weather instead.' +
+    ' After searching, answer in at most three short sentences.' +
     ' In the answer, write every number with the digits 0-9, never with kanji numerals (12度, not 十二度).' +
     ' After the answer, add one last line that starts with "よみ:" and gives the whole answer in hiragana, with a' +
     ' space after each phrase, and numbers, units and symbols written out in hiragana; keep 、 。 and ？.' +
@@ -80,8 +83,11 @@ function countNonSystem() {
   return n;
 }
 
-function addToHistory(role, content) {
-  conversationHistory.push({ role: role, content: content });
+// phase は回答に付いてきたときだけ残す（次の問い合わせで落とすと質が下がりうる、と公式の説明にある）
+function addToHistory(role, content, phase) {
+  var message = { role: role, content: content };
+  if (phase) message.phase = phase;
+  conversationHistory.push(message);
   while (countNonSystem() > MAX_HISTORY) {
     var idx = firstNonSystemIndex();
     if (idx === -1) break;
@@ -132,6 +138,55 @@ function splitReading(reply) {
   return { text: reply.substring(0, last.index).replace(/\s+$/, ''), reading: reading };
 }
 
+// web検索の回答には、本文の途中に「([example.com](https://example.com/...))」の形で出典が入る。
+// ウォッチでは押せず読み上げの邪魔にもなるので、本文から外し、サイトの名前だけを最後の行に出す（ADR-054）
+var URL_SRC = 'https?:\\/\\/(?:[^\\s()]|\\([^\\s()]*\\))+';
+var LINK_SRC = '\\[([^\\]]*)\\]\\(' + URL_SRC + '\\)';
+var CITATION_RE = new RegExp('[ \\t]*[(\uff08]\\s*' + LINK_SRC + '(?:[\\s,;\u3001]*' + LINK_SRC + ')*\\s*[)\uff09]', 'g');
+var LINK_RE = new RegExp(LINK_SRC, 'g');
+function hostOf(url) {
+  var m = /^https?:\/\/(?:www\.)?([^\/:?#()]+)/.exec(url);
+  return m ? m[1] : '';
+}
+function stripLinks(text) {
+  return text
+    .replace(/\ue200[^\ue201]*\ue201/g, '')                       // 出典の内部の印が、まれにそのまま出てくる
+    .replace(CITATION_RE, '')
+    // かっこのないリンクは、言葉なら残し、サイトの名前だけなら外す
+    .replace(LINK_RE, function(m, label) {
+      return label.replace(/^www\./, '') === hostOf(m.substring(label.length + 3)) ? '' : label;
+    })
+    .replace(/[ \t]+(?=[\u3001\u3002\n]|$)/g, '');
+}
+
+// 出典のサイトの名前。同じサイトは 1 回だけ、2 つまで
+var SOURCE_MARK = '出典: ';
+var MAX_SOURCES = 2;
+function sourceLine(urls) {
+  var hosts = [];
+  for (var i = 0; i < urls.length && hosts.length < MAX_SOURCES; i++) {
+    var host = hostOf(urls[i]);
+    if (host && hosts.indexOf(host) < 0) hosts.push(host);
+  }
+  return hosts.length ? '\n' + SOURCE_MARK + hosts.join(', ') : '';
+}
+
+function utf8Length(text) { return unescape(encodeURIComponent(text)).length; }
+
+// 回答は 500 文字（sendResponse）と 511 バイト（ウォッチ）で切られる。最後の出典の行が切れないよう、
+// 長い本文のほうを縮める
+var ANSWER_MAX_CHARS = 500;
+var WATCH_TEXT_BYTES = 511;
+function fitsWatch(text) { return text.length <= ANSWER_MAX_CHARS && utf8Length(text) <= WATCH_TEXT_BYTES; }
+function withSources(text, urls) {
+  var line = sourceLine(urls);
+  if (!line || fitsWatch(text + line)) return text + line;
+  while (text.length && !fitsWatch(text + '…' + line)) {
+    text = text.slice(0, -1).replace(/[\ud800-\udbff]$/, '');  // 2 単位の文字を半分だけ残すと、数えるときに例外になる
+  }
+  return text + '…' + line;
+}
+
 // 表示した回答ごとの読み。会話履歴から読み上げるときにも使う（ウォッチの履歴は5件まで）。
 var readings = [];
 function rememberReading(text, reading) {
@@ -144,7 +199,7 @@ function readingFor(text) {
     if (readings[i].text === text) return readings[i].reading;
   }
   // ウォッチの履歴は回答を 511 バイトで切る。切られた長さのときだけ、同じ回答の頭なら同じ読みを使う
-  if (!text || unescape(encodeURIComponent(text)).length < 480) return '';
+  if (!text || utf8Length(text) < 480) return '';
   for (var j = readings.length - 1; j >= 0; j--) {
     if (readings[j].text.indexOf(text) === 0) return readings[j].reading;
   }
@@ -214,7 +269,7 @@ function sendResponse(text, reading) {
   lastReading = spokenReading(awaTts.numbersToKana(speechText.spoken(reading || '')))
     .replace(/[^\u3040-\u30ff\u3001\u3002\uff01\uff1f!?' ]/g, '').substring(0, 500);
   // 絵文字はウォッチの字体で豆腐になり、awa-tts も読めないので送る前に除く（ADR-040）
-  lastAnswer = speechText.stripEmoji(text).replace(/\u2103/g, '度').substring(0, 500);
+  lastAnswer = speechText.stripEmoji(text).replace(/\u2103/g, '度').substring(0, ANSWER_MAX_CHARS);
   dict[KEY_RESPONSE] = lastAnswer;
   rememberReading(lastAnswer, lastReading);
   sendWithRetry(dict, 'response');
@@ -299,7 +354,8 @@ function handleSpeak(format, chunkMax, credit, text, speed) {
   // 読みが見つからない古い回答だけ文のまま読む
   var shown = text || lastAnswer || '';
   var reading = readingFor(shown);
-  var pieces = speechText.sentences(reading || shown);
+  // 読みがなければ文のまま読むが、出典の行は読まない
+  var pieces = speechText.sentences(reading || shown.split('\n' + SOURCE_MARK)[0]);
   if (!pieces.length) {
     endSpeech('no text', 'err:text');
     return;
@@ -325,69 +381,67 @@ function stopSpeak() {
 // Tools (OpenAI function calling)
 // ===========================================================================
 
+// strict を書かないと、API が引数をすべて必須とみなす形に直そうとする。省ける引数があるので false にする
 var OPENAI_TOOLS = [
   {
     type: 'function',
-    'function': {
-      name: 'get_weather',
-      description: 'Get the weather forecast for a location on a date. ' +
-        'Use this for any question about weather, temperature, rain, snow or wind.',
-      parameters: {
-        type: 'object',
-        properties: {
-          location: {
-            type: 'string',
-            description: "Place name, e.g. 'Tokyo' or '大阪'. " +
-              "Omit to use the user's current location."
-          },
-          date: {
-            type: 'string',
-            description: 'Target date in YYYY-MM-DD. Omit for today. ' +
-              'Forecasts are available up to 16 days ahead.'
-          }
-        }
-      }
-    }
-  },
-  {
-    type: 'function',
-    'function': {
-      name: 'set_timer',
-      description: 'Set a countdown timer on the smartwatch. ' +
-        'Use this when the user asks for a timer, e.g. "12分タイマーして".',
-      parameters: {
-        type: 'object',
-        properties: {
-          duration_seconds: {
-            type: 'integer',
-            description: 'Timer length in seconds. Minimum 30.'
-          },
-          label: {
-            type: 'string',
-            description: "Short label for the timer, e.g. 'パスタ'. " +
-              'Omit if the user gave no purpose.'
-          }
+    name: 'get_weather',
+    description: 'Get the weather forecast for a location on a date. ' +
+      'Use this for any question about weather, temperature, rain, snow or wind.',
+    parameters: {
+      type: 'object',
+      properties: {
+        location: {
+          type: 'string',
+          description: "Place name, e.g. 'Tokyo' or '大阪'. " +
+            "Omit to use the user's current location."
         },
-        required: ['duration_seconds']
+        date: {
+          type: 'string',
+          description: 'Target date in YYYY-MM-DD. Omit for today. ' +
+            'Forecasts are available up to 16 days ahead.'
+        }
       }
-    }
+    },
+    strict: false
   },
   {
     type: 'function',
-    'function': {
-      name: 'start_stopwatch',
-      description: 'Start a stopwatch on the smartwatch. ' +
-        'Use this when the user asks to start a stopwatch, e.g. "ストップウォッチ開始".',
-      parameters: {
-        type: 'object',
-        properties: {
-          label: {
-            type: 'string',
-            description: 'Short label for the stopwatch. Omit if none given.'
-          }
+    name: 'set_timer',
+    description: 'Set a countdown timer on the smartwatch. ' +
+      'Use this when the user asks for a timer, e.g. "12分タイマーして".',
+    parameters: {
+      type: 'object',
+      properties: {
+        duration_seconds: {
+          type: 'integer',
+          description: 'Timer length in seconds. Minimum 30.'
+        },
+        label: {
+          type: 'string',
+          description: "Short label for the timer, e.g. 'パスタ'. " +
+            'Omit if the user gave no purpose.'
+        }
+      },
+      required: ['duration_seconds']
+    },
+    strict: false
+  },
+  {
+    type: 'function',
+    name: 'start_stopwatch',
+    description: 'Start a stopwatch on the smartwatch. ' +
+      'Use this when the user asks to start a stopwatch, e.g. "ストップウォッチ開始".',
+    parameters: {
+      type: 'object',
+      properties: {
+        label: {
+          type: 'string',
+          description: 'Short label for the stopwatch. Omit if none given.'
         }
       }
-    }
+    },
+    strict: false
   }
 ];
 
@@ -395,6 +449,16 @@ var OPENAI_MODEL = 'gpt-6-luna';  // ADR-049
 
 // ツール実行→再問い合わせの最大ラウンド数（無限ループ防止）
 var MAX_TOOL_ROUNDS = 2;
+
+// web検索（ADR-054）。検索は 1 回ごとに料金がかかるので、1 つの質問で使える回数を決めておく。0 なら検索しない
+var MAX_WEB_SEARCHES = 3;
+var WEB_SEARCH_TOOL = {
+  type: 'web_search',
+  search_context_size: 'low',                              // 短い答えには少しで足り、速くて安い
+  user_location: { type: 'approximate', country: 'JP' }    // 省くと米国とみなされる
+};
+
+var REQUEST_TIMEOUT_MS = 30000;  // 検索が入ると返事が遅くなる
 
 function pad2(n) { return (n < 10 ? '0' : '') + n; }
 
@@ -520,25 +584,22 @@ function startStopwatchOnWatch(args, cb) {
   cb(JSON.stringify({ status: 'started' }));
 }
 
-// assistant の tool_calls をすべて実行し、結果を添えて再問い合わせする
-function executeToolCalls(assistantMsg, apiKey, extraMessages, round) {
-  extraMessages.push(assistantMsg);
-  var calls = assistantMsg.tool_calls;
+// モデルが頼んだツールをすべて実行し、結果を添えて再問い合わせする
+function executeToolCalls(calls, apiKey, extraItems, round, searchesLeft) {
   var results = [];
   var pending = calls.length;
 
   function finish(idx, content) {
-    results[idx] = { role: 'tool', tool_call_id: calls[idx].id, content: content };
+    results[idx] = { type: 'function_call_output', call_id: calls[idx].call_id, output: content };
     pending--;
     if (pending === 0) {
-      for (var k = 0; k < results.length; k++) extraMessages.push(results[k]);
-      runCompletion(apiKey, extraMessages, round + 1);
+      runResponse(apiKey, extraItems.concat(results), round + 1, searchesLeft);
     }
   }
 
   for (var i = 0; i < calls.length; i++) {
     (function(idx) {
-      var fn = calls[idx]['function'] || {};
+      var fn = calls[idx];
       console.log('[WA] tool call: ' + fn.name + ' args=' + fn.arguments);
       var args = {};
       try { args = JSON.parse(fn.arguments || '{}'); } catch (e) {}
@@ -555,38 +616,67 @@ function executeToolCalls(assistantMsg, apiKey, extraMessages, round) {
   }
 }
 
-// conversationHistory + 今回のツール往復（extraMessages）から messages を組み立てる。
-// tool 往復は履歴に永続化しない（トリムで assistant/tool ペアが壊れるのを防ぐ）。
-// system メッセージには相対日付（明日・週末等）解決用に今日の日付を注入する。
-function buildMessages(extraMessages) {
+// system 指示。相対日付（明日・週末等）解決用に今日の日付を注入する。
+function buildInstructions() {
   var now = new Date();
   var days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-  var messages = [{
-    role: 'system',
-    content: conversationHistory[0].content +
-      ' Today is ' + localDateStr(now) + ' (' + days[now.getDay()] + ').'
-  }];
-  for (var i = 1; i < conversationHistory.length; i++) messages.push(conversationHistory[i]);
-  for (var j = 0; j < extraMessages.length; j++) messages.push(extraMessages[j]);
-  return messages;
+  return conversationHistory[0].content +
+    ' Today is ' + localDateStr(now) + ' (' + days[now.getDay()] + ').';
 }
 
-function runCompletion(apiKey, extraMessages, round) {
-  var body = JSON.stringify({
+// 応答の output を、回答の文・出典の URL・ツールの呼び出し・検索した回数に分ける
+function readOutput(output) {
+  var result = { text: '', phase: undefined, urls: [], calls: [], replay: [], searches: 0 };
+  var texts = [];
+  for (var i = 0; i < output.length; i++) {
+    var item = output[i];
+    if (item.type === 'web_search_call') {
+      result.searches++;
+      continue;  // store: false では、検索の記録を送り返すと「見つからない」と断られる（ADR-054）
+    }
+    result.replay.push(item);
+    if (item.type === 'function_call') result.calls.push(item);
+    if (item.type !== 'message' || item.phase === 'commentary') continue;  // commentary は途中の独り言
+    if (item.phase) result.phase = item.phase;
+    for (var j = 0; j < item.content.length; j++) {
+      var part = item.content[j];
+      if (part.type === 'refusal') texts.push(part.refusal);
+      if (part.type !== 'output_text') continue;
+      texts.push(part.text);
+      var notes = part.annotations || [];
+      for (var k = 0; k < notes.length; k++) {
+        if (notes[k].type === 'url_citation') result.urls.push(notes[k].url);
+      }
+    }
+  }
+  result.text = texts.join('\n');
+  return result;
+}
+
+// conversationHistory + 今回のツール往復（extraItems）を送る。
+// ツールの往復は履歴に残さない（トリムで呼び出しと結果のペアが壊れるのを防ぐ）。
+function runResponse(apiKey, extraItems, round, searchesLeft) {
+  var request = {
     model: OPENAI_MODEL,
-    // Chat Completions で tools を使えるのは none のときだけ。既定の medium は遅く、考えた分も上限に数えられる
-    reasoning_effort: 'none',
-    max_completion_tokens: 400,  // 回答とその読み。このモデルは max_tokens を受け付けない
-    messages: buildMessages(extraMessages),
+    reasoning: { effort: 'none' },  // 既定の medium は遅く、考えた分も上限に数えられる
+    max_output_tokens: 800,         // 回答とその読み、検索の言葉、出典のリンク
+    store: false,                   // 省くと、会話が OpenAI に 30 日以上残る
+    instructions: buildInstructions(),
+    input: conversationHistory.slice(1).concat(extraItems),
     tools: OPENAI_TOOLS
-  });
+  };
+  if (searchesLeft > 0) {
+    request.tools = OPENAI_TOOLS.concat([WEB_SEARCH_TOOL]);
+    request.max_tool_calls = searchesLeft;  // 数えるのは web検索だけで、自作のツールは入らない
+  }
+  var body = JSON.stringify(request);
   console.log('[WA] request body length: ' + body.length + ' round=' + round);
 
   var req = new XMLHttpRequest();
-  req.open('POST', 'https://api.openai.com/v1/chat/completions', true);
+  req.open('POST', 'https://api.openai.com/v1/responses', true);
   req.setRequestHeader('Content-Type', 'application/json');
   req.setRequestHeader('Authorization', 'Bearer ' + apiKey);
-  req.timeout = 15000;
+  req.timeout = REQUEST_TIMEOUT_MS;
 
   req.onload = function() {
     console.log('[WA] onload status: ' + req.status);
@@ -594,21 +684,31 @@ function runCompletion(apiKey, extraMessages, round) {
     if (req.status === 200) {
       try {
         var data = JSON.parse(req.responseText);
-        var msg = data.choices[0].message;
-        if (msg.tool_calls && msg.tool_calls.length > 0) {
+        if (data.status === 'failed') {  // HTTP は 200 でも、中で失敗していることがある
+          sendStatus('error:' + ((data.error && data.error.message) || 'failed').substring(0, 60));
+          return;
+        }
+        var out = readOutput(data.output);
+        if (out.searches) console.log('[WA] web searches: ' + out.searches);
+        if (out.calls.length > 0) {
           if (round >= MAX_TOOL_ROUNDS) {
             console.log('[WA] tool round limit exceeded');
             sendStatus('error:tool_loop');
             return;
           }
-          executeToolCalls(msg, apiKey, extraMessages, round);
+          executeToolCalls(out.calls, apiKey, extraItems.concat(out.replay), round, searchesLeft - out.searches);
           return;
         }
-        var parts = splitReading(msg.content || '');
+        var answer = stripLinks(out.text);
+        var parts = splitReading(answer);
         console.log('[WA] reply len=' + parts.text.length + ' reading len=' + parts.reading.length);
+        if (!parts.text) {
+          sendStatus('error:empty_reply');
+          return;
+        }
         // 履歴には「よみ:」の行も残す（モデルが前の回答を見て読みの行を省くようにならないよう）
-        addToHistory('assistant', msg.content || '');
-        sendResponse(parts.text, parts.reading);
+        addToHistory('assistant', answer, out.phase);
+        sendResponse(withSources(parts.text, out.urls), parts.reading);
       } catch (err) {
         console.log('[WA] parse error: ' + err);
         sendStatus('error:parse_fail');
@@ -709,7 +809,7 @@ function handleQuery(text) {
   console.log('[WA] using key prefix: ' + apiKey.substring(0, 7));
 
   addToHistory('user', text);
-  runCompletion(apiKey, [], 0);
+  runResponse(apiKey, [], 0, MAX_WEB_SEARCHES);
 }
 
 Pebble.addEventListener('ready', function() {
