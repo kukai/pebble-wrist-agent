@@ -1099,6 +1099,10 @@ static int16_t flow_anchor(void) {
   int16_t view_h = flow_view_h();
   int16_t below = 0;
   for (int i = view; i <= s_hist_len && below < view_h; i++) below += flow_height(i);
+  // 質問が長いと、その下の「考え中...」や失敗の理由が画面の外に出る。待っている間は、質問の終わりのほうを見せる
+  if (below > view_h && (s_current_screen == SCREEN_LOADING || s_current_screen == SCREEN_ASK_FAIL)) {
+    return FLOW_TOP + view_h - below;
+  }
   if (below >= view_h) return FLOW_TOP - (view == s_hist_view ? s_flow_scroll : 0);
   int16_t room = view_h - below;
   int16_t above = 0;
