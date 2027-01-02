@@ -942,6 +942,7 @@ static void set_answer_style_content(const char *body) {
 #define FLOW_KEY_GAP     8    // 操作の案内と、その上の字との間
 #define FLOW_KEY_X       56   // ボタンの名前の後ろ、することを書く位置
 #define FLOW_STEP        96   // 長い答えを 1 回で送る量（4 行分）
+#define FLOW_JUMP_MS     500  // UP・DOWN をこれだけ押し続けると、端まで飛ぶ
 #define FLOW_TIE_H       24   // 「続き: ...」の行（ADR-061）
 #define FLOW_CARD_H      72   // 動いているタイマー（ADR-060）。下の 4px は残りの線
 #define FLOW_CARD_SW_H   64   // ストップウォッチ。線はない
@@ -1509,6 +1510,19 @@ static void flow_down_click(ClickRecognizerRef r, void *ctx) {
   }
 }
 
+// 長押しで、いちばん古い話の頭と、「新しい話」の場所へ飛ぶ
+static void flow_up_long_click(ClickRecognizerRef r, void *ctx) {
+  if (s_hist_view > 0 && s_hist_len > 0) {
+    flow_go(0);
+  } else if (s_flow_scroll > 0) {
+    flow_scroll_to(0);
+  }
+}
+
+static void flow_down_long_click(ClickRecognizerRef r, void *ctx) {
+  if (s_hist_view < s_hist_len) flow_go(s_hist_len);
+}
+
 static void flow_back_click(ClickRecognizerRef r, void *ctx) {
   if (pcm_player_stats()->state != PcmPlayerIdle) {
     speak_stop();
@@ -1521,7 +1535,9 @@ static void flow_click_config(void *ctx) {
   window_single_click_subscribe(BUTTON_ID_SELECT, flow_select_click);
   window_long_click_subscribe(BUTTON_ID_SELECT, 700, flow_select_long_click, NULL);
   window_single_click_subscribe(BUTTON_ID_UP, flow_up_click);
+  window_long_click_subscribe(BUTTON_ID_UP, FLOW_JUMP_MS, flow_up_long_click, NULL);
   window_single_click_subscribe(BUTTON_ID_DOWN, flow_down_click);
+  window_long_click_subscribe(BUTTON_ID_DOWN, FLOW_JUMP_MS, flow_down_long_click, NULL);
   window_single_click_subscribe(BUTTON_ID_BACK, flow_back_click);
 }
 
