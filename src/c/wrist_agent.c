@@ -77,7 +77,6 @@
 #define FLOW_RESUME_S 300  // 直前のやり取りからこの秒数以内に開いたら、その話から始める（ADR-058）
 #define HIST_Q_SIZE 128
 #define HIST_A_SIZE 512
-typedef struct { char q[HIST_Q_SIZE]; char a[HIST_A_SIZE]; } HistEntry;
 
 // ---------------------------------------------------------------------------
 // Timer / stopwatch slots (persisted)
@@ -104,6 +103,7 @@ typedef struct { char q[HIST_Q_SIZE]; char a[HIST_A_SIZE]; } HistEntry;
 #define PERSIST_KEY_HIST_A0_BASE 220  // +i, first 256 bytes of a
 #define PERSIST_KEY_HIST_A1_BASE 230  // +i, remaining bytes of a
 #define HIST_A_CHUNK 256
+#define PERSIST_KEY_HIST_CARD_BASE 240  // +i, cards（ADR-060）。カードがなければ書かない
 
 typedef enum {
   SLOT_EMPTY     = 0,
@@ -124,9 +124,25 @@ typedef struct {
   char    label[SLOT_LABEL_SIZE];
   int32_t laps[MAX_LAPS];  // stopwatch: 記録した Lap 履歴（古い順）
   uint8_t lap_count;       // 0..MAX_LAPS
+  int32_t stamp;           // 作った時刻。流れのカードと結び付ける（ADR-060）。前の版で作ったものは 0
 } Slot;
 
 static Slot s_slots[SLOT_COUNT];
+
+// 声でセットしたタイマー/SW を、流れに出すカード（ADR-060）。動いている間はスロットから描き、
+// スロットがなくなったら、残した記録を描く
+#define CARD_MAX 3  // 1 つの質問でセットできる数
+typedef struct {
+  uint8_t kind;    // SlotKind。SLOT_EMPTY ならカードなし
+  char    label[SLOT_LABEL_SIZE];
+  int32_t stamp;   // Slot.stamp
+  int32_t end_ts;  // 終わった時刻。0 なら、終わる前になくなった
+} Card;
+typedef struct {
+  char q[HIST_Q_SIZE];
+  char a[HIST_A_SIZE];
+  Card cards[CARD_MAX];
+} HistEntry;
 static void trim_utf8_tail(char *buf);
 
 // ---------------------------------------------------------------------------
@@ -320,6 +336,7 @@ static char        s_stt_err[96];
 typedef enum { AskNone, AskWaiting, AskFailed } AskState;
 static AskState    s_ask;
 static char        s_ask_err[128];  // 答えをもらえなかった理由
+static Card        s_ask_cards[CARD_MAX];  // 待っている間にセットされたもの。答えが届いたら履歴に入れる
 
 // 読み上げ（ADR-038）
 static uint8_t   s_volume = SPEAK_VOLUME;
@@ -382,6 +399,51 @@ static void persist_slot(int idx) {
   } else {
     persist_write_data(PERSIST_KEY_SLOT_BASE + idx, &s_slots[idx], sizeof(Slot));
   }
+}
+
+static Slot *card_slot(const Card *card) {
+  for (int i = 0; i < SLOT_COUNT; i++) {
+    if (s_slots[i].kind == card->kind && s_slots[i].stamp == card->stamp) return &s_slots[i];
+  }
+  return NULL;
+}
+
+// 声でセットしたスロットのカードを、答えが届くまで置いておく
+static void card_add(const Slot *slot) {
+  for (int i = 0; i < CARD_MAX; i++) {
+    Card *card = &s_ask_cards[i];
+    if (card->kind != SLOT_EMPTY) continue;
+    *card = (Card){ .kind = slot->kind, .stamp = slot->stamp };
+    strcpy(card->label, slot->label);
+    return;
+  }
+}
+
+static bool cards_finish(Card *cards, int32_t stamp, time_t end_ts) {
+  for (int i = 0; i < CARD_MAX; i++) {
+    if (cards[i].kind == SLOT_EMPTY || cards[i].stamp != stamp) continue;
+    cards[i].end_ts = (int32_t)end_ts;
+    return true;
+  }
+  return false;
+}
+
+// タイマーが終わった。カードに時刻を残す
+static void card_finish(const Slot *slot) {
+  if (slot->stamp == 0 || cards_finish(s_ask_cards, slot->stamp, slot->target_ts)) return;
+  for (int i = 0; i < s_hist_len; i++) {
+    if (!cards_finish(s_hist[i].cards, slot->stamp, slot->target_ts)) continue;
+    persist_write_data(PERSIST_KEY_HIST_CARD_BASE + i, s_hist[i].cards, sizeof(s_hist[i].cards));
+    return;
+  }
+}
+
+// 同じ秒に 2 つ作っても重ならないようにする
+static int32_t slot_new_stamp(void) {
+  static int32_t last;
+  int32_t now = (int32_t)time(NULL);
+  last = now > last ? now : last + 1;
+  return last;
 }
 
 static void clear_slot(int idx) {
@@ -507,6 +569,7 @@ static void handle_timer_fired(int idx, bool vibrate) {
   if (idx < 0 || idx >= SLOT_COUNT || s_slots[idx].kind != SLOT_TIMER) return;
   strncpy(s_alarm_label, s_slots[idx].label, SLOT_LABEL_SIZE - 1);
   s_alarm_label[SLOT_LABEL_SIZE - 1] = '\0';
+  card_finish(&s_slots[idx]);
   clear_slot(idx);
   refresh_home_menu();
   if (vibrate) {
@@ -538,6 +601,7 @@ static void sanitize_slots(void) {
     if (wakeup_query(s->wakeup_id, NULL)) continue;
     if (now >= s->target_ts) {
       // アプリ外で発火済み (Wakeup 起動経路で通知済みのはず)
+      card_finish(s);
       clear_slot(i);
     } else {
       // 予約が失われている → 残り時間で再スケジュール
@@ -574,10 +638,16 @@ static void persist_history(void) {
       persist_write_data(PERSIST_KEY_HIST_A0_BASE + i, s_hist[i].a, HIST_A_CHUNK);
       persist_write_data(PERSIST_KEY_HIST_A1_BASE + i, s_hist[i].a + HIST_A_CHUNK,
                          HIST_A_SIZE - HIST_A_CHUNK);
+      if (s_hist[i].cards[0].kind != SLOT_EMPTY) {
+        persist_write_data(PERSIST_KEY_HIST_CARD_BASE + i, s_hist[i].cards, sizeof(s_hist[i].cards));
+      } else {
+        persist_delete(PERSIST_KEY_HIST_CARD_BASE + i);
+      }
     } else {
       persist_delete(PERSIST_KEY_HIST_Q_BASE + i);
       persist_delete(PERSIST_KEY_HIST_A0_BASE + i);
       persist_delete(PERSIST_KEY_HIST_A1_BASE + i);
+      persist_delete(PERSIST_KEY_HIST_CARD_BASE + i);
     }
   }
 }
@@ -606,6 +676,9 @@ static void history_load(void) {
     }
     s_hist[i].a[HIST_A_SIZE - 1] = '\0';
     trim_utf8_tail(s_hist[i].a);
+    if (persist_exists(PERSIST_KEY_HIST_CARD_BASE + i)) {
+      persist_read_data(PERSIST_KEY_HIST_CARD_BASE + i, s_hist[i].cards, sizeof(s_hist[i].cards));
+    }
   }
   // 直前のやり取りからすぐなら、その話から始める。過ぎていれば「話しかける」場所から（ADR-058）
   s_hist_view = s_hist_len;
@@ -630,6 +703,8 @@ static void push_history(const char *q, const char *a) {
   }
   copy_utf8(s_hist[s_hist_len].q, q, HIST_Q_SIZE);
   copy_utf8(s_hist[s_hist_len].a, a, HIST_A_SIZE);
+  memcpy(s_hist[s_hist_len].cards, s_ask_cards, sizeof(s_ask_cards));
+  memset(s_ask_cards, 0, sizeof(s_ask_cards));
   s_hist_len++;
   s_hist_view = s_hist_len - 1;
   flow_forget_sizes();
@@ -676,6 +751,9 @@ static void set_answer_style_content(const char *title, const char *body, const 
 #define FLOW_GAP         10   // 区切りの線から、次の話まで
 #define FLOW_NEW_H       62   // 「話しかける」場所の高さ
 #define FLOW_STEP        96   // 長い答えを 1 回で送る量（4 行分）
+#define FLOW_CARD_H      72   // タイマー/SW のカード（ADR-060）
+#define FLOW_CARD_DONE_H 54   // 終わったタイマーのカード
+#define FLOW_CARD_GAP    6
 
 static GRect flow_bounds(void) {
   return layer_get_bounds(s_flow_layer);
@@ -694,11 +772,29 @@ static int16_t flow_text_w(void) {
   return flow_bounds().size.w - FLOW_MARGIN * 2;
 }
 
+// カードがあれば主役はカードなので、答え（「セットしました」など）は小さい字で添える
+static const char *flow_answer_font(int i) {
+  return s_hist[i].cards[0].kind != SLOT_EMPTY ? FONT_KEY_GOTHIC_18 : FONT_KEY_GOTHIC_24_BOLD;
+}
+
+static int16_t flow_card_h(const Card *card) {
+  return card_slot(card) ? FLOW_CARD_H : FLOW_CARD_DONE_H;
+}
+
+// 1 件のカード全部の高さ。終わると変わるので、覚えずに毎回数える
+static int16_t flow_cards_h(int i) {
+  int16_t h = 0;
+  for (int k = 0; k < CARD_MAX && s_hist[i].cards[k].kind != SLOT_EMPTY; k++) {
+    h += flow_card_h(&s_hist[i].cards[k]) + FLOW_CARD_GAP;
+  }
+  return h;
+}
+
 static const FlowSize *flow_size(int i) {
   FlowSize *size = &s_flow_sizes[i];
   if (size->a_h == 0) {
     size->q = flow_text_size(s_hist[i].q, FONT_KEY_GOTHIC_18, FLOW_BUBBLE_W);
-    size->a_h = flow_text_size(s_hist[i].a, FONT_KEY_GOTHIC_24_BOLD, flow_text_w()).h;
+    size->a_h = flow_text_size(s_hist[i].a, flow_answer_font(i), flow_text_w()).h;
     if (size->a_h <= 0) size->a_h = 1;
   }
   return size;
@@ -769,7 +865,7 @@ static int16_t flow_height(int i) {
   }
   if (i >= s_hist_len) return FLOW_NEW_H;
   const FlowSize *size = flow_size(i);
-  return size->q.h + FLOW_Q_EXTRA + size->a_h + FLOW_A_EXTRA + FLOW_GAP;
+  return size->q.h + FLOW_Q_EXTRA + flow_cards_h(i) + size->a_h + FLOW_A_EXTRA + FLOW_GAP;
 }
 
 // 見ている話の終わりまで送るのに必要な量。画面に収まっていれば 0
@@ -824,6 +920,51 @@ static void flow_draw_ask(GContext *ctx, int16_t y) {
   }
 }
 
+// 動いている間（止めている間も）は残り・経過の時間、終わったら終わった時刻
+static void flow_draw_card(GContext *ctx, const Card *card, int16_t y) {
+  const Slot *slot = card_slot(card);
+  GRect box = GRect(FLOW_MARGIN, y, flow_text_w(), flow_card_h(card));
+  int16_t text_w = box.size.w - 16;
+  graphics_context_set_stroke_color(ctx, slot ? GColorBlack : GColorLightGray);
+  graphics_draw_round_rect(ctx, box, 8);
+  graphics_draw_round_rect(ctx, GRect(box.origin.x + 1, y + 1, box.size.w - 2, box.size.h - 2), 7);
+
+  char title[64];
+  // ストップウォッチは、名前があると 1 行に収まらないので短く書く
+  const char *name = card->kind == SLOT_TIMER ? "\xe3\x82\xbf\xe3\x82\xa4\xe3\x83\x9e\xe3\x83\xbc"                          // UTF-8: "タイマー"
+                     : card->label[0] ? "\xe8\xa8\x88\xe6\xb8\xac"              // UTF-8: "計測"
+                                      : "\xe3\x82\xb9\xe3\x83\x88\xe3\x83\x83\xe3\x83\x97\xe3\x82\xa6\xe3\x82\xa9\xe3\x83\x83\xe3\x83\x81";  // UTF-8: "ストップウォッチ"
+  snprintf(title, sizeof(title), "%s%s%s%s", name, card->label[0] ? " " : "", card->label,
+           slot && !slot->running ? "(\xe5\x81\x9c\xe6\xad\xa2)" : "");  // UTF-8: "(停止)"
+  graphics_context_set_text_color(ctx, GColorDarkGray);
+  graphics_draw_text(ctx, title, fonts_get_system_font(FONT_KEY_GOTHIC_18),
+                     GRect(box.origin.x + 8, y + 1, text_w, 22),
+                     GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
+
+  char text[40];
+  GRect text_box = GRect(box.origin.x + 8, y + 18, text_w, 50);
+  if (slot) {
+    int32_t seconds = slot_display_seconds(slot);
+    format_hms(text, sizeof(text), seconds);
+    graphics_context_set_text_color(ctx, GColorBlack);
+    // 10 時間を超えると、大きい字では収まらない
+    graphics_draw_text(ctx, text, fonts_get_system_font(seconds < 36000 ? FONT_KEY_BITHAM_42_BOLD
+                                                                       : FONT_KEY_BITHAM_30_BLACK),
+                       text_box, GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
+    return;
+  }
+  if (card->end_ts) {
+    time_t end = card->end_ts;
+    size_t len = strftime(text, sizeof(text), clock_is_24h_style() ? "%H:%M" : "%I:%M", localtime(&end));
+    snprintf(text + len, sizeof(text) - len, "\xe3\x81\xab\xe7\xb5\x82\xe4\xba\x86");  // UTF-8: "に終了"
+  } else {
+    strcpy(text, card->kind == SLOT_TIMER ? "\xe5\x8f\x96\xe3\x82\x8a\xe6\xb6\x88\xe3\x81\x97\xe3\x81\xbe\xe3\x81\x97\xe3\x81\x9f"      // UTF-8: "取り消しました"
+                                          : "\xe3\x83\xaa\xe3\x82\xbb\xe3\x83\x83\xe3\x83\x88\xe3\x81\x97\xe3\x81\xbe\xe3\x81\x97\xe3\x81\x9f");  // UTF-8: "リセットしました"
+  }
+  graphics_draw_text(ctx, text, fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD), text_box,
+                     GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
+}
+
 static void flow_draw_entry(GContext *ctx, int i, int16_t y) {
   GRect b = flow_bounds();
   bool current = i == flow_view();  // 見ている話だけ濃く描く
@@ -852,15 +993,50 @@ static void flow_draw_entry(GContext *ctx, int i, int16_t y) {
   flow_draw_bubble(ctx, s_hist[i].q, size->q, y, current);
 
   int16_t a_y = y + size->q.h + FLOW_Q_EXTRA;
+  for (int k = 0; k < CARD_MAX && s_hist[i].cards[k].kind != SLOT_EMPTY; k++) {
+    flow_draw_card(ctx, &s_hist[i].cards[k], a_y);
+    a_y += flow_card_h(&s_hist[i].cards[k]) + FLOW_CARD_GAP;
+  }
   int16_t line_y = a_y + size->a_h + FLOW_A_EXTRA;
   if (a_y < b.size.h && line_y > FLOW_TOP) {  // 画面の外の長い答えは、並べる計算もさせない
     graphics_context_set_text_color(ctx, current ? GColorBlack : GColorLightGray);
-    graphics_draw_text(ctx, s_hist[i].a, fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD),
+    graphics_draw_text(ctx, s_hist[i].a, fonts_get_system_font(flow_answer_font(i)),
                        GRect(FLOW_MARGIN, a_y, b.size.w - FLOW_MARGIN * 2, size->a_h + 8),
                        GTextOverflowModeWordWrap, GTextAlignmentLeft, NULL);
   }
   graphics_context_set_fill_color(ctx, GColorLightGray);
   graphics_fill_rect(ctx, GRect(FLOW_MARGIN, line_y, b.size.w - FLOW_MARGIN * 2, 1), 0, GCornerNone);
+}
+
+// そのスロットのカードが画面に見えているか（下の枠が少し隠れるくらいなら、時間は読める）
+static bool flow_shows_slot(const Slot *slot) {
+  int16_t bottom = flow_bounds().size.h;
+  int first = flow_view();
+  int16_t y = flow_anchor();
+  while (first > 0 && y > FLOW_TOP) y -= flow_height(--first);
+  for (int i = first; i < s_hist_len && y < bottom; i++) {
+    int16_t card_y = y + flow_size(i)->q.h + FLOW_Q_EXTRA;
+    for (int k = 0; k < CARD_MAX && s_hist[i].cards[k].kind != SLOT_EMPTY; k++) {
+      const Card *card = &s_hist[i].cards[k];
+      int16_t h = flow_card_h(card);
+      if (card_slot(card) == slot) return card_y >= FLOW_TOP && card_y + h <= bottom + 8;
+      card_y += h + FLOW_CARD_GAP;
+    }
+    y += flow_height(i);
+  }
+  return false;
+}
+
+// 下の帯に出すスロット。動いていて、カードが見えていないもののうち、先に鳴るタイマー。なければ SW
+static const Slot *flow_strip_slot(void) {
+  const Slot *best = NULL;
+  for (int i = 0; i < SLOT_COUNT; i++) {
+    const Slot *slot = &s_slots[i];
+    if (slot->kind == SLOT_EMPTY || !slot->running || flow_shows_slot(slot)) continue;
+    if (!best || (slot->kind == SLOT_TIMER &&
+                  (best->kind != SLOT_TIMER || slot->target_ts < best->target_ts))) best = slot;
+  }
+  return best;
 }
 
 static void flow_draw(Layer *layer, GContext *ctx) {
@@ -1643,6 +1819,7 @@ static void menu_item_stopwatch(void) {
   Slot *s = &s_slots[idx];
   memset(s, 0, sizeof(Slot));
   s->kind      = SLOT_STOPWATCH;
+  s->stamp     = slot_new_stamp();
   s->wakeup_id = -1;
   persist_slot(idx);
   refresh_home_menu();
@@ -1699,17 +1876,23 @@ static void tick_handler(struct tm *tick_time, TimeUnits units_changed) {
     layer_mark_dirty(menu_layer_get_layer(s_home_menu_layer));
   } else if (s_current_screen == SCREEN_SLOT) {
     refresh_slot_screen();
-  } else if (screen_is_flow(s_current_screen) && (units_changed & MINUTE_UNIT)) {
-    layer_mark_dirty(s_flow_layer);  // 右上の時刻
+  } else if (screen_is_flow(s_current_screen)) {
+    bool card = false;
+    for (int i = 0; i < SLOT_COUNT; i++) {
+      if (s_slots[i].kind != SLOT_EMPTY && s_slots[i].running && flow_shows_slot(&s_slots[i])) card = true;
+    }
+    if (card || (units_changed & MINUTE_UNIT)) layer_mark_dirty(s_flow_layer);  // カードの時間と、右上の時刻
+    refresh_flow_strip();
   }
 }
 
-// 流れの画面は、動いているタイマーの満了を見張るときだけ毎秒にする。ほかは時刻のために毎分でよい
+// 流れの画面は、タイマー/SW が動いているときだけ毎秒にする。ほかは時刻のために毎分でよい
 static void update_tick(void) {
   if (s_current_screen == SCREEN_HOME || s_current_screen == SCREEN_SLOT) {
     tick_timer_service_subscribe(SECOND_UNIT, tick_handler);
   } else if (screen_is_flow(s_current_screen)) {
-    tick_timer_service_subscribe(slot_kind_running(SLOT_TIMER) ? SECOND_UNIT : MINUTE_UNIT, tick_handler);
+    bool running = slot_kind_running(SLOT_TIMER) || slot_kind_running(SLOT_STOPWATCH);
+    tick_timer_service_subscribe(running ? SECOND_UNIT : MINUTE_UNIT, tick_handler);
   } else {
     tick_timer_service_unsubscribe();
   }
@@ -2537,6 +2720,7 @@ static void send_query(void) {
     return;
   }
   s_ask = AskWaiting;
+  memset(s_ask_cards, 0, sizeof(s_ask_cards));
   show_screen(SCREEN_LOADING);
 }
 
@@ -2566,6 +2750,7 @@ static int handle_timer_set(int32_t seconds, const char *label) {
   Slot *s = &s_slots[idx];
   memset(s, 0, sizeof(Slot));
   s->kind      = SLOT_TIMER;
+  s->stamp     = slot_new_stamp();
   s->duration  = seconds < TIMER_MIN_SECONDS ? TIMER_MIN_SECONDS : seconds;
   s->wakeup_id = -1;
   if (label) {
@@ -2589,6 +2774,11 @@ static int handle_timer_set(int32_t seconds, const char *label) {
 static int handle_stopwatch_start(const char *label) {
   for (int i = 0; i < SLOT_COUNT; i++) {
     if (s_slots[i].kind == SLOT_STOPWATCH) {
+      // リセットして 0 秒で止まっているものは、使っていないのと同じ。作り直して計り始める
+      if (!s_slots[i].running && s_slots[i].elapsed == 0) {
+        clear_slot(i);
+        break;
+      }
       set_home_status("\xe8\xa8\x88\xe6\xb8\xac\xe3\x81\xaf"
                       "1\xe3\x81\xa4\xe3\x81\xbe\xe3\x81\xa7");
       // UTF-8: "計測は1つまで"
@@ -2604,6 +2794,7 @@ static int handle_stopwatch_start(const char *label) {
   Slot *s = &s_slots[idx];
   memset(s, 0, sizeof(Slot));
   s->kind      = SLOT_STOPWATCH;
+  s->stamp     = slot_new_stamp();
   s->running   = 1;
   s->start_ts  = time(NULL);
   s->wakeup_id = -1;
@@ -2612,6 +2803,7 @@ static int handle_stopwatch_start(const char *label) {
   }
   persist_slot(idx);
   refresh_home_menu();
+  update_tick();
   return idx;
 }
 
@@ -2744,7 +2936,7 @@ static void speak_send(const char *text) {
   refresh_flow_strip();
 }
 
-// 流れの下の帯。読み上げの状態、失敗などの文、操作の案内の順に優先する
+// 流れの下の帯。読み上げの状態、失敗などの文、動いているタイマー、操作の案内の順に優先する
 static void flow_strip_set(const char *text, GColor background, GColor color) {
   text_layer_set_background_color(s_flow_strip_layer, background);
   text_layer_set_text_color(s_flow_strip_layer, color);
@@ -2770,6 +2962,7 @@ static void refresh_flow_strip(void) {
   const PcmPlayerStats *st = pcm_player_stats();
   bool speaking = st->state != PcmPlayerIdle;
   static char text[sizeof(s_flow_note)];
+  const Slot *slot = NULL;
   if (st->state == PcmPlayerBuffering) {
     if (strncmp(s_speak_note, "synth:", 6) == 0) {
       snprintf(text, sizeof(text), "\xe5\x90\x88\xe6\x88\x90\xe4\xb8\xad %.20s", s_speak_note + 6);  // UTF-8: "合成中 %s"
@@ -2791,10 +2984,17 @@ static void refresh_flow_strip(void) {
     strcpy(text, "\xe8\xaa\xad\xe3\x81\xbf\xe4\xb8\x8a\xe3\x81\x92\xe3\x82\xaa\xe3\x83\x95(\xe8\xa8\xad\xe5\xae\x9a)");  // UTF-8: "読み上げオフ(設定)"
   } else if (s_speak_result && strncmp(s_speak_note, "err:", 4) == 0) {
     snprintf(text, sizeof(text), "\xe8\xaa\xad\xe3\x82\x81\xe3\x81\x9a:%s", s_speak_note + 4);  // UTF-8: "読めず:%s"
+  } else if ((slot = flow_strip_slot())) {
+    // 時間を先に書く。名前が長いときは、後ろが省略される
+    char time_text[12];
+    format_hms(time_text, sizeof(time_text), slot_display_seconds(slot));
+    const char *name = slot->kind == SLOT_TIMER ? "\xe3\x82\xbf\xe3\x82\xa4\xe3\x83\x9e\xe3\x83\xbc" : "\xe8\xa8\x88\xe6\xb8\xac\xe4\xb8\xad";  // UTF-8: "タイマー" / "計測中"
+    snprintf(text, sizeof(text), "%s %s", time_text, slot->label[0] ? slot->label : name);
   } else {
     strcpy(text, "SEL:\xe8\xa9\xb1\xe3\x81\x99");  // UTF-8: "SEL:話す"
   }
-  flow_strip_set(text, speaking ? GColorCobaltBlue : GColorLightGray, speaking ? GColorWhite : GColorBlack);
+  bool blue = speaking || slot;
+  flow_strip_set(text, blue ? GColorCobaltBlue : GColorLightGray, blue ? GColorWhite : GColorBlack);
 }
 
 // 読み上げ中（合成を待つ間も含む）はバックライトを点けたままにする。
@@ -2865,11 +3065,13 @@ static void inbox_received_handler(DictionaryIterator *iter, void *ctx) {
 
   if (timer_tuple) {
     int slot = handle_timer_set(timer_tuple->value->int32, label);
+    if (slot >= 0 && s_ask == AskWaiting) card_add(&s_slots[slot]);
     if (tool_tuple) tool_result_send(tool_tuple->value->int32, slot);
   }
 
   if (sw_tuple) {
     int slot = handle_stopwatch_start(label);
+    if (slot >= 0 && s_ask == AskWaiting) card_add(&s_slots[slot]);
     if (tool_tuple) tool_result_send(tool_tuple->value->int32, slot);
   }
 
