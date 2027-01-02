@@ -1584,8 +1584,9 @@ static bool slot_kind_running(SlotKind kind) {
   return false;
 }
 
-// 一覧の項目を、出す順に items へ書き、数を返す（items は NULL でもよい）。動いているタイマー（早く終わる順）と SW を
-// 先頭に、止めたタイマーは「タイマー」の上に出す。「タイマー」は新しくセットする行で、3 つあるときは出さない
+// 一覧の項目を、出す順に items へ書き、数を返す（items は NULL でもよい）。タイマーの行は、動いているもの（早く終わる順）、
+// 止めたもの、新しくセットする「タイマー」（3 つあるときは出さない）の順に、いつも続けて並べる（ADR-073）。
+// 動いているものがあれば、タイマーと SW を天気より先に出す
 #define HOME_ROW_MAX (ARRAY_LENGTH(s_home_rows) + APP_MAX + TIMER_MAX)
 static uint16_t home_items(uint8_t *out) {
   uint8_t items[HOME_ROW_MAX];
@@ -1598,14 +1599,16 @@ static uint16_t home_items(uint8_t *out) {
     }
     items[at] = HOME_ITEM_SLOT + i;
   }
-  bool stopwatch = slot_kind_running(SLOT_STOPWATCH);
-  if (stopwatch) items[count++] = HOME_ITEM_STOPWATCH;
-  items[count++] = HOME_ITEM_WEATHER;
+  bool timer_first = count > 0;
+  bool stopwatch_first = !timer_first && slot_kind_running(SLOT_STOPWATCH);
+  if (stopwatch_first) items[count++] = HOME_ITEM_STOPWATCH;
+  if (!timer_first) items[count++] = HOME_ITEM_WEATHER;
   for (int i = 0; i < SLOT_COUNT; i++) {
     if (s_slots[i].kind == SLOT_TIMER && !s_slots[i].running) items[count++] = HOME_ITEM_SLOT + i;
   }
   if (timer_count() < TIMER_MAX) items[count++] = HOME_ITEM_TIMER;
-  if (!stopwatch) items[count++] = HOME_ITEM_STOPWATCH;
+  if (!stopwatch_first) items[count++] = HOME_ITEM_STOPWATCH;
+  if (timer_first) items[count++] = HOME_ITEM_WEATHER;
   for (int i = 0; i < s_app_count; i++) items[count++] = HOME_ITEM_APP + i;
   items[count++] = HOME_ITEM_SETTINGS;
   if (out) memcpy(out, items, count);
