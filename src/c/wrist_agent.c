@@ -369,6 +369,7 @@ static char        s_stt_err[96];
 typedef enum { AskNone, AskHeard, AskWaiting, AskFailed } AskState;  // AskHeard: 聞き取った文を、タイマーを止めたあとに見せる
 static AskState    s_ask;
 static AppTimer   *s_ask_timer;     // 答えを待つ上限（ADR-067）
+static bool        s_ask_unsure;    // AskFailed のうち、合図が来なかっただけで、質問は届いているかもしれない（ADR-072）
 static int32_t     s_ask_prev;      // どの番号の続きとして話しているか。0 なら新しい話（ADR-061）
 static char        s_ask_err[128];  // 答えをもらえなかった理由
 static Card        s_ask_cards[CARD_MAX];  // 待っている間にセットされたもの。答えが届いたら履歴に入れる
@@ -2687,11 +2688,27 @@ static void ask_timeout(void *ctx) {
   ask_fail("\xe3\x82\xb9\xe3\x83\x9e\xe3\x83\x9b\xe3\x81\x8b\xe3\x82\x89\xe8\xbf\x94\xe4\xba\x8b\xe3\x81\x8c\xe3\x81\x82\xe3\x82\x8a\xe3\x81\xbe\xe3\x81\x9b\xe3\x82\x93");  // UTF-8: "スマホから返事がありません"
 }
 
+static void ask_wait(void) {
+  s_ask = AskWaiting;
+  s_ask_unsure = false;
+  ask_timer_cancel();
+  s_ask_timer = app_timer_register(ASK_TIMEOUT_MS, ask_timeout, NULL);
+}
+
+// 送れなかったと思った質問への依頼や答えが来た。届いていたので、待っているところに戻る（ADR-072）
+static void ask_resume(void) {
+  if (s_ask != AskFailed || !s_ask_unsure) return;
+  ask_wait();
+  if (s_current_screen != SCREEN_ALARM) show_screen(SCREEN_LOADING);
+}
+
 static void ask_fail_select_click(ClickRecognizerRef r, void *ctx) {
   send_query();
 }
 
 static void ask_fail_back_click(ClickRecognizerRef r, void *ctx) {
+  if (s_ask_unsure) send_command("ask_cancel");
+  s_ask_unsure = false;
   to_flow("");
 }
 
@@ -3178,9 +3195,7 @@ static void send_query(void) {
     ask_fail("\xe9\x80\x81\xe3\x82\x8c\xe3\x81\xbe\xe3\x81\x9b\xe3\x82\x93\xe3\x81\xa7\xe3\x81\x97\xe3\x81\x9f");  // UTF-8: "送れませんでした"
     return;
   }
-  s_ask = AskWaiting;
-  ask_timer_cancel();
-  s_ask_timer = app_timer_register(ASK_TIMEOUT_MS, ask_timeout, NULL);
+  ask_wait();
   memset(s_ask_cards, 0, sizeof(s_ask_cards));
   show_screen(SCREEN_LOADING);
 }
@@ -3569,6 +3584,7 @@ static void inbox_received_handler(DictionaryIterator *iter, void *ctx) {
     label = label_tuple->value->cstring;
   }
 
+  if (timer_tuple || sw_tuple || resp_tuple) ask_resume();
   bool repeated = tool_tuple && tool_repeated(tool_tuple->value->int32);
 
   if (timer_tuple && !repeated) {
@@ -3629,7 +3645,9 @@ static void outbox_failed_handler(DictionaryIterator *iter, AppMessageResult rea
 
   APP_LOG(APP_LOG_LEVEL_WARNING, "outbox failed: %d", (int)reason);
   if (dict_find(iter, KEY_QUERY) && s_ask == AskWaiting) {
+    if (s_ask_cards[0].kind != SLOT_EMPTY) return;  // もうセットを頼まれたので、届いている。このまま待つ
     ask_fail("\xe3\x81\xa4\xe3\x81\xaa\xe3\x81\x8c\xe3\x82\x89\xe3\x81\x9a\xe3\x80\x81\xe9\x80\x81\xe3\x82\x8c\xe3\x81\xbe\xe3\x81\x9b\xe3\x82\x93\xe3\x81\xa7\xe3\x81\x97\xe3\x81\x9f");  // UTF-8: "つながらず、送れませんでした"
+    s_ask_unsure = true;
   }
 }
 
