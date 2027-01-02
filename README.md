@@ -40,7 +40,7 @@ recognize, one per line. This needs SDK 4.44 and watch firmware 4.44.3 or later.
 
 If you assign the app to a hold of the DOWN button in the watch's Quick Launch settings, it starts listening as
 soon as it opens. Opened any other way, it starts on your conversation: SELECT
-talks, UP goes back to earlier answers, and DOWN past the last one opens the list of functions (weather, timer,
+talks and continues the exchange on screen (from "新しい話" at the bottom it starts a new one), UP goes back to earlier answers, and DOWN past the last one opens the list of functions (weather, timer,
 stopwatch, settings). Hold SELECT to hear the answer on screen.
 
 To open other watch apps from that list, tick them in the settings (up to five). The list shows the apps
@@ -50,7 +50,8 @@ settings again.
 
 ## Where your data goes
 
-- **OpenAI** (`api.openai.com`): what you say to the watch (as text) and the recent conversation. Web searches
+- **OpenAI** (`api.openai.com`): what you say to the watch (as text) and, when you continue an exchange, up to
+  five earlier exchanges of that conversation. Web searches
   run on OpenAI's side; the app itself does not contact the sites it finds. The app asks OpenAI not to store the
   responses (`store: false`). If you turn on speech recognition with OpenAI, also the recording of what you say and your list of names.
 - **Open-Meteo** (`open-meteo.com`): for weather questions, the place name you asked about, or your phone's
@@ -61,6 +62,9 @@ settings again.
   settings are passed in its URL, never the key. Your list of names, the names and
   UUIDs of the watch apps installed in the Pebble app, and which of them you chose are passed after `#`, which
   browsers do not send to the server.
+
+Your last 20 exchanges are saved in the app's storage on your phone, and the last 5 on the watch. To delete both, open
+設定 (settings) in the watch app and choose 会話を消す.
 
 ## Known limitations
 

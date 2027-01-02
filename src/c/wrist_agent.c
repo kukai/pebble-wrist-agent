@@ -31,6 +31,7 @@
 #define KEY_APPS            20  // phone -> watch: 機能の一覧に出すアプリ（handle_apps() 参照）。空なら行を出さない
 #define KEY_APP_STATUS      21  // phone -> watch: 開けなかったときに出す文
 #define KEY_TOOL_RESULT     22  // phone -> watch: 依頼の番号（タイマー/SW と一緒に届く）。watch -> phone: "<番号>:ok:<秒>" 等（ADR-057）
+#define KEY_TURN            23  // watch -> phone: 続ける話の番号（0 なら新しい話）。phone -> watch: 新しいやり取りの番号（ADR-061）
 
 #define SPEAK_FORMAT        SpeakerPcmFormat_16kHz_16bit  // 8bit の量子化の雑音を避ける（送る量は倍、ADR-044）
 #define SPEAK_VOLUME        50    // 音量の初期値（設定メニューで変更、ADR-038）
@@ -74,6 +75,7 @@
 // Conversation history (C-side ring buffer)
 // ---------------------------------------------------------------------------
 #define HIST_CAP    5
+#define TALK_MAX    5  // 続けるときにモデルへ渡る、さかのぼるやり取りの数（PKJS の turns.js と同じ）
 #define FLOW_RESUME_S 300  // 直前のやり取りからこの秒数以内に開いたら、その話から始める（ADR-058）
 #define HIST_Q_SIZE 128
 #define HIST_A_SIZE 512
@@ -103,6 +105,7 @@
 #define PERSIST_KEY_HIST_A0_BASE 220  // +i, first 256 bytes of a
 #define PERSIST_KEY_HIST_A1_BASE 230  // +i, remaining bytes of a
 #define HIST_A_CHUNK 256
+#define PERSIST_KEY_HIST_TURN_BASE 250  // +i, turn と prev（ADR-061）
 #define PERSIST_KEY_HIST_CARD_BASE 240  // +i, cards（ADR-060）。カードがなければ書かない
 
 typedef enum {
@@ -142,6 +145,8 @@ typedef struct {
   char q[HIST_Q_SIZE];
   char a[HIST_A_SIZE];
   Card cards[CARD_MAX];
+  int32_t turn;  // スマホが付けた番号（答えた時刻）。前の版のやり取りは 0 で、続けられない（ADR-061）
+  int32_t prev;  // どの番号の続きか。0 なら新しい話
 } HistEntry;
 static void trim_utf8_tail(char *buf);
 
@@ -308,7 +313,7 @@ static char      s_status_buf[64];
 
 static HistEntry s_hist[HIST_CAP];
 static int       s_hist_len  = 0;
-static int       s_hist_view = 0;  // 流れで見ている位置。s_hist_len なら、いちばん下の「話しかける」場所
+static int       s_hist_view = 0;  // 流れで見ている位置。s_hist_len なら、いちばん下の「新しい話」の場所
 static char      s_answer_display[256];
 
 // 会話の流れ（ADR-058）
@@ -335,6 +340,7 @@ static char        s_stt_err[96];
 // 質問の行き先（ADR-059）。タイマーの満了で画面が替わっても覚えておく
 typedef enum { AskNone, AskWaiting, AskFailed } AskState;
 static AskState    s_ask;
+static int32_t     s_ask_prev;      // どの番号の続きとして話しているか。0 なら新しい話（ADR-061）
 static char        s_ask_err[128];  // 答えをもらえなかった理由
 static Card        s_ask_cards[CARD_MAX];  // 待っている間にセットされたもの。答えが届いたら履歴に入れる
 
@@ -638,6 +644,8 @@ static void persist_history(void) {
       persist_write_data(PERSIST_KEY_HIST_A0_BASE + i, s_hist[i].a, HIST_A_CHUNK);
       persist_write_data(PERSIST_KEY_HIST_A1_BASE + i, s_hist[i].a + HIST_A_CHUNK,
                          HIST_A_SIZE - HIST_A_CHUNK);
+      int32_t ids[2] = { s_hist[i].turn, s_hist[i].prev };
+      persist_write_data(PERSIST_KEY_HIST_TURN_BASE + i, ids, sizeof(ids));
       if (s_hist[i].cards[0].kind != SLOT_EMPTY) {
         persist_write_data(PERSIST_KEY_HIST_CARD_BASE + i, s_hist[i].cards, sizeof(s_hist[i].cards));
       } else {
@@ -648,6 +656,7 @@ static void persist_history(void) {
       persist_delete(PERSIST_KEY_HIST_A0_BASE + i);
       persist_delete(PERSIST_KEY_HIST_A1_BASE + i);
       persist_delete(PERSIST_KEY_HIST_CARD_BASE + i);
+      persist_delete(PERSIST_KEY_HIST_TURN_BASE + i);
     }
   }
 }
@@ -676,11 +685,17 @@ static void history_load(void) {
     }
     s_hist[i].a[HIST_A_SIZE - 1] = '\0';
     trim_utf8_tail(s_hist[i].a);
+    if (persist_exists(PERSIST_KEY_HIST_TURN_BASE + i)) {
+      int32_t ids[2] = { 0, 0 };
+      persist_read_data(PERSIST_KEY_HIST_TURN_BASE + i, ids, sizeof(ids));
+      s_hist[i].turn = ids[0];
+      s_hist[i].prev = ids[1];
+    }
     if (persist_exists(PERSIST_KEY_HIST_CARD_BASE + i)) {
       persist_read_data(PERSIST_KEY_HIST_CARD_BASE + i, s_hist[i].cards, sizeof(s_hist[i].cards));
     }
   }
-  // 直前のやり取りからすぐなら、その話から始める。過ぎていれば「話しかける」場所から（ADR-058）
+  // 直前のやり取りからすぐなら、その話から始める。過ぎていれば「新しい話」の場所から（ADR-058）
   s_hist_view = s_hist_len;
   if (s_hist_len > 0 && persist_exists(PERSIST_KEY_HIST_TIME)) {
     time_t ago = time(NULL) - (time_t)persist_read_int(PERSIST_KEY_HIST_TIME);
@@ -696,7 +711,7 @@ static void clear_history(void) {
   persist_history();
 }
 
-static void push_history(const char *q, const char *a) {
+static void push_history(const char *q, const char *a, int32_t turn, int32_t prev) {
   if (s_hist_len == HIST_CAP) {
     memmove(s_hist, s_hist + 1, sizeof(HistEntry) * (HIST_CAP - 1));
     s_hist_len--;
@@ -705,6 +720,8 @@ static void push_history(const char *q, const char *a) {
   copy_utf8(s_hist[s_hist_len].a, a, HIST_A_SIZE);
   memcpy(s_hist[s_hist_len].cards, s_ask_cards, sizeof(s_ask_cards));
   memset(s_ask_cards, 0, sizeof(s_ask_cards));
+  s_hist[s_hist_len].turn = turn;
+  s_hist[s_hist_len].prev = prev;
   s_hist_len++;
   s_hist_view = s_hist_len - 1;
   flow_forget_sizes();
@@ -740,7 +757,7 @@ static void set_answer_style_content(const char *title, const char *body, const 
 // ---------------------------------------------------------------------------
 // 会話の流れ (SCREEN_FLOW、ADR-058)
 // ---------------------------------------------------------------------------
-// s_hist を古い順に縦につなぎ、最後に「話しかける」場所を置いた 1 枚の絵を、上下に動かして見せる。
+// s_hist を古い順に縦につなぎ、最後に「新しい話」の場所を置いた 1 枚の絵を、上下に動かして見せる。
 // 見ている話は上端にそろえる。ただし下が余るときは、余らないところまで下げて、前の話の終わりを見せる。
 #define FLOW_TOP         24   // 時刻の行。この下に流れを描く
 #define FLOW_MARGIN      6
@@ -749,8 +766,9 @@ static void set_answer_style_content(const char *title, const char *body, const 
 #define FLOW_Q_EXTRA     12   // 質問の字の高さに足す、吹き出しの余白と、答えまでの間
 #define FLOW_A_EXTRA     10   // 答えの字の下から、区切りの線まで
 #define FLOW_GAP         10   // 区切りの線から、次の話まで
-#define FLOW_NEW_H       62   // 「話しかける」場所の高さ
+#define FLOW_NEW_H       62   // 「新しい話」の場所の高さ
 #define FLOW_STEP        96   // 長い答えを 1 回で送る量（4 行分）
+#define FLOW_TIE_H       24   // 「続き: ...」の行（ADR-061）
 #define FLOW_CARD_H      72   // タイマー/SW のカード（ADR-060）
 #define FLOW_CARD_DONE_H 54   // 終わったタイマーのカード
 #define FLOW_CARD_GAP    6
@@ -800,7 +818,7 @@ static const FlowSize *flow_size(int i) {
   return size;
 }
 
-// 話している途中の 1 件（ADR-059）。「話しかける」場所の代わりに描く
+// 話している途中の 1 件（ADR-059）。「新しい話」の場所の代わりに描く
 typedef struct {
   const char *q;     // 吹き出しの字
   const char *a;     // その下の字。なければ ""
@@ -859,13 +877,47 @@ static int flow_view(void) {
   return screen_is_asking(s_current_screen) ? s_hist_len : s_hist_view;
 }
 
+// i 番目がどの番号の続きか。0 なら新しい話
+static int32_t flow_prev(int i) {
+  if (i < s_hist_len) return s_hist[i].prev;
+  return screen_is_asking(s_current_screen) ? s_ask_prev : 0;
+}
+
+// すぐ上の話の続きか。そうなら、間の線を引かない
+static bool flow_continues(int i) {
+  return i > 0 && i <= s_hist_len && flow_prev(i) != 0 && s_hist[i - 1].turn == flow_prev(i);
+}
+
+// 離れた話の続きなら、どの話の続きかを 1 行で出す
+static int16_t flow_tie_h(int i) {
+  return flow_prev(i) != 0 && !flow_continues(i) ? FLOW_TIE_H : 0;
+}
+
+static int hist_find(int32_t turn) {
+  for (int i = s_hist_len - 1; turn != 0 && i >= 0; i--) {
+    if (s_hist[i].turn == turn) return i;
+  }
+  return -1;
+}
+
+// 濃く描く話か。見ている話と、それがさかのぼって続いている話（次に話すとき、モデルに渡る会話）
+static bool flow_in_talk(int i) {
+  int at = flow_view();
+  int left = at < s_hist_len ? TALK_MAX : TALK_MAX + 1;
+  for (; at >= 0 && left > 0; left--) {
+    if (at == i) return true;
+    at = hist_find(flow_prev(at));
+  }
+  return false;
+}
+
 static int16_t flow_height(int i) {
   if (i >= s_hist_len && screen_is_asking(s_current_screen)) {
-    return s_flow_ask.size.q.h + FLOW_Q_EXTRA + s_flow_ask.size.a_h + s_flow_ask.sub_h + FLOW_A_EXTRA;
+    return flow_tie_h(i) + s_flow_ask.size.q.h + FLOW_Q_EXTRA + s_flow_ask.size.a_h + s_flow_ask.sub_h + FLOW_A_EXTRA;
   }
   if (i >= s_hist_len) return FLOW_NEW_H;
   const FlowSize *size = flow_size(i);
-  return size->q.h + FLOW_Q_EXTRA + flow_cards_h(i) + size->a_h + FLOW_A_EXTRA + FLOW_GAP;
+  return flow_tie_h(i) + size->q.h + FLOW_Q_EXTRA + flow_cards_h(i) + size->a_h + FLOW_A_EXTRA + FLOW_GAP;
 }
 
 // 見ている話の終わりまで送るのに必要な量。画面に収まっていれば 0
@@ -967,14 +1019,24 @@ static void flow_draw_card(GContext *ctx, const Card *card, int16_t y) {
 
 static void flow_draw_entry(GContext *ctx, int i, int16_t y) {
   GRect b = flow_bounds();
-  bool current = i == flow_view();  // 見ている話だけ濃く描く
+  bool current = flow_in_talk(i);
+  if (flow_tie_h(i) > 0) {
+    char tie[HIST_Q_SIZE + 16] = "\xe5\x89\x8d\xe3\x81\xae\xe8\xa9\xb1\xe3\x81\xae\xe7\xb6\x9a\xe3\x81\x8d";  // UTF-8: "前の話の続き"（もう履歴にない）
+    int from = hist_find(flow_prev(i));
+    if (from >= 0) snprintf(tie, sizeof(tie), "\xe7\xb6\x9a\xe3\x81\x8d: %s", s_hist[from].q);  // UTF-8: "続き: %s"
+    graphics_context_set_text_color(ctx, current ? GColorDarkGray : GColorLightGray);
+    graphics_draw_text(ctx, tie, fonts_get_system_font(FONT_KEY_GOTHIC_18),
+                       GRect(FLOW_MARGIN, y - 2, flow_text_w(), 22),
+                       GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
+    y += FLOW_TIE_H;
+  }
   if (i >= s_hist_len && screen_is_asking(s_current_screen)) {
     flow_draw_ask(ctx, y);
     return;
   }
   if (i >= s_hist_len) {
     graphics_context_set_text_color(ctx, current ? GColorBlack : GColorLightGray);
-    graphics_draw_text(ctx, "\xe8\xa9\xb1\xe3\x81\x97\xe3\x81\x8b\xe3\x81\x91\xe3\x82\x8b",  // UTF-8: "話しかける"
+    graphics_draw_text(ctx, "\xe6\x96\xb0\xe3\x81\x97\xe3\x81\x84\xe8\xa9\xb1",  // UTF-8: "新しい話"
                        fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD),
                        GRect(FLOW_MARGIN, y, b.size.w - FLOW_MARGIN * 2, 30),
                        GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
@@ -1004,6 +1066,7 @@ static void flow_draw_entry(GContext *ctx, int i, int16_t y) {
                        GRect(FLOW_MARGIN, a_y, b.size.w - FLOW_MARGIN * 2, size->a_h + 8),
                        GTextOverflowModeWordWrap, GTextAlignmentLeft, NULL);
   }
+  if (flow_continues(i + 1)) return;
   graphics_context_set_fill_color(ctx, GColorLightGray);
   graphics_fill_rect(ctx, GRect(FLOW_MARGIN, line_y, b.size.w - FLOW_MARGIN * 2, 1), 0, GCornerNone);
 }
@@ -1015,7 +1078,7 @@ static bool flow_shows_slot(const Slot *slot) {
   int16_t y = flow_anchor();
   while (first > 0 && y > FLOW_TOP) y -= flow_height(--first);
   for (int i = first; i < s_hist_len && y < bottom; i++) {
-    int16_t card_y = y + flow_size(i)->q.h + FLOW_Q_EXTRA;
+    int16_t card_y = y + flow_tie_h(i) + flow_size(i)->q.h + FLOW_Q_EXTRA;
     for (int k = 0; k < CARD_MAX && s_hist[i].cards[k].kind != SLOT_EMPTY; k++) {
       const Card *card = &s_hist[i].cards[k];
       int16_t h = flow_card_h(card);
@@ -1093,11 +1156,17 @@ static void flow_scroll_to(int16_t scroll) {
   refresh_flow();
 }
 
+// 見ている話の続きとして話す。「新しい話」の場所なら、前の話を渡さない
+static void talk_from_view(void) {
+  s_ask_prev = s_hist_view < s_hist_len ? s_hist[s_hist_view].turn : 0;
+  start_listening();
+}
+
 // どこを見ていても話せる。読み上げ中なら、止めて聞く
 static void flow_select_click(ClickRecognizerRef r, void *ctx) {
   speak_stop();
   s_flow_note[0] = '\0';
-  start_listening();
+  talk_from_view();
 }
 
 static void flow_select_long_click(ClickRecognizerRef r, void *ctx) {
@@ -1835,6 +1904,7 @@ static void menu_item_weather(void) {
     "\xe4\xbb\x8a\xe6\x97\xa5\xe3\x81\xae\xe5\xa4\xa9\xe6\xb0\x97\xe3\x82\x92"
     "\xe6\x95\x99\xe3\x81\x88\xe3\x81\xa6");
   // UTF-8: "今日の天気を教えて"
+  s_ask_prev = 0;  // いつも新しい話
   send_query();
 }
 
@@ -2712,6 +2782,7 @@ static void send_query(void) {
   AppMessageResult result = app_message_outbox_begin(&out);
   if (result == APP_MSG_OK) {
     dict_write_cstring(out, KEY_QUERY, s_query_buf);
+    dict_write_int32(out, KEY_TURN, s_ask_prev);
     result = app_message_outbox_send();
   }
   if (result != APP_MSG_OK) {
@@ -2990,6 +3061,8 @@ static void refresh_flow_strip(void) {
     format_hms(time_text, sizeof(time_text), slot_display_seconds(slot));
     const char *name = slot->kind == SLOT_TIMER ? "\xe3\x82\xbf\xe3\x82\xa4\xe3\x83\x9e\xe3\x83\xbc" : "\xe8\xa8\x88\xe6\xb8\xac\xe4\xb8\xad";  // UTF-8: "タイマー" / "計測中"
     snprintf(text, sizeof(text), "%s %s", time_text, slot->label[0] ? slot->label : name);
+  } else if (s_hist_view < s_hist_len && s_hist[s_hist_view].turn != 0) {
+    strcpy(text, "SEL:\xe7\xb6\x9a\xe3\x81\x91\xe3\x81\xa6\xe8\xa9\xb1\xe3\x81\x99");  // UTF-8: "SEL:続けて話す"
   } else {
     strcpy(text, "SEL:\xe8\xa9\xb1\xe3\x81\x99");  // UTF-8: "SEL:話す"
   }
@@ -3076,7 +3149,9 @@ static void inbox_received_handler(DictionaryIterator *iter, void *ctx) {
   }
 
   if (resp_tuple && s_ask == AskWaiting) {  // 待つのをやめたあとに届いた答えは捨てる
-    push_history(s_query_buf, resp_tuple->value->cstring);  // 見る位置も、この話に移る
+    Tuple *turn_tuple = dict_find(iter, KEY_TURN);
+    push_history(s_query_buf, resp_tuple->value->cstring,
+                 turn_tuple ? turn_tuple->value->int32 : 0, s_ask_prev);  // 見る位置も、この話に移る
     if (s_current_screen == SCREEN_ALARM) {  // 止めたら、この答えに戻る
       s_ask = AskNone;
       s_alarm_from_home = false;
@@ -3387,7 +3462,7 @@ static bool launched_by_down_hold(void) {
 
 static void launch_listen(void *ctx) {
   // 起動の直後にタイマーが満了して ALARM が出ていたら、そちらを優先する
-  if (s_current_screen == SCREEN_FLOW) start_listening();
+  if (s_current_screen == SCREEN_FLOW) talk_from_view();
 }
 
 static void init(void) {
