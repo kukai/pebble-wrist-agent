@@ -206,7 +206,8 @@ typedef enum {
   SCREEN_TIMER_CONFIRM,
   SCREEN_LAPS,
   SCREEN_ALARM,
-  SCREEN_SETTINGS,  // 設定（音量）。SLOT のレイヤーを使い回す（ADR-038）
+  SCREEN_SETTINGS,  // 設定の一覧（ADR-055）
+  SCREEN_SETTING,   // 一覧で選んだ 1 項目の値。SLOT のレイヤーを使い回す
 } Screen;
 
 // ---------------------------------------------------------------------------
@@ -241,6 +242,11 @@ static TextLayer   *s_slot_sub_layer;
 static TextLayer   *s_slot_hint_layer;
 static int          s_open_slot = -1;  // SCREEN_SLOT が表示中のスロット番号
 
+// Settings list (題と下部ヒントは Slot view のものを使い回す)。
+// 隠したレイヤーにもタッチは当たる。HOME のメニューと重なる位置なので、HOME を
+// タップして設定の行が選ばれないよう、出していない間は隠すのでなく画面から外す。
+static MenuLayer   *s_settings_menu_layer;
+
 // Timer set picker (分秒ピッカー)
 static TextLayer   *s_tset_title_layer;
 static TextLayer   *s_tset_min_layer;
@@ -269,6 +275,7 @@ static char          s_alarm_label[SLOT_LABEL_SIZE];
 // home_click_config_provider) instead of relying on default fallback, and
 // override UP/DOWN with cyclic-scroll versions (home_up_click/home_down_click).
 static ClickConfigProvider s_home_menu_ccp;
+static ClickConfigProvider s_settings_menu_ccp;
 
 // ---------------------------------------------------------------------------
 // State
@@ -311,7 +318,7 @@ static bool      s_pending_weather = false;
 // 読み上げ（ADR-038）
 static uint8_t   s_volume = SPEAK_VOLUME;
 static uint8_t   s_speed = SPEAK_SPEED;     // 話す速さ（百分率）
-static bool      s_settings_speed;          // 設定画面で速さを選んでいる
+static bool      s_settings_speed;          // 値の画面が「話す速さ」か（false なら「音量」）
 static char      s_speak_note[32];    // PKJS からの状態（"prep" / "off" / "err:..."）
 static char      s_speak_hint[48];    // ANSWER / WEATHER の下部ヒント
 
@@ -322,7 +329,7 @@ static void show_screen(Screen screen);
 static void speak_stop(void);
 static void speak_start(const char *text);
 static void update_speak_hint(void);
-static void refresh_settings_screen(void);
+static void refresh_setting_screen(void);
 static void send_query(void);
 static void heard_cancel(void);
 static void refresh_heard_screen(void);
@@ -649,6 +656,16 @@ static void refresh_home_menu(void) {
 
 static uint16_t menu_get_num_sections(MenuLayer *menu, void *ctx) {
   return 1;
+}
+
+// UP/DOWN は循環スクロールにする（最後の行で DOWN → 先頭へ、先頭の行で UP → 末尾へ）。
+// MenuLayer の既定の UP/DOWN（末尾/先頭で止まる）を上書きする。
+static void menu_step(MenuLayer *menu, uint16_t rows, int delta) {
+  MenuIndex idx = menu_layer_get_selected_index(menu);
+  idx.row = (uint16_t)((idx.row + rows + delta) % rows);
+  // MenuRowAlignNone だと選択行が切り替わってもビューポートがスクロールせず、
+  // どの行が選ばれているか画面上わからなくなるため Center を指定する。
+  menu_layer_set_selected_index(menu, idx, MenuRowAlignCenter, true);
 }
 
 static uint16_t home_row_count(void) {
@@ -1377,6 +1394,7 @@ static void hide_all_screens(void) {
   layer_set_hidden(text_layer_get_layer(s_slot_time_layer), true);
   layer_set_hidden(text_layer_get_layer(s_slot_sub_layer), true);
   layer_set_hidden(text_layer_get_layer(s_slot_hint_layer), true);
+  layer_remove_from_parent(menu_layer_get_layer(s_settings_menu_layer));
   layer_set_hidden(text_layer_get_layer(s_tset_title_layer), true);
   layer_set_hidden(text_layer_get_layer(s_tset_min_layer), true);
   layer_set_hidden(text_layer_get_layer(s_tset_colon_layer), true);
@@ -1453,7 +1471,7 @@ static void answer_click_config(void *ctx) {
 
 // 天気は単発の応答表示のため、履歴前後移動・リセットの長押しはバインドしない
 // ---------------------------------------------------------------------------
-// Settings (音量。ADR-038)
+// Settings (音量・話す速さ。ADR-038、一覧は ADR-055)
 // ---------------------------------------------------------------------------
 static void set_volume(int v) {
   if (v < SPEAK_VOLUME_STEP) v = SPEAK_VOLUME_STEP;
@@ -1461,7 +1479,7 @@ static void set_volume(int v) {
   s_volume = (uint8_t)v;
   pcm_player_set_volume(s_volume);
   persist_write_int(PERSIST_KEY_VOLUME, s_volume);
-  refresh_settings_screen();
+  refresh_setting_screen();
 }
 
 // 話す速さ（百分率）。読み上げのたびに PKJS へ送る
@@ -1479,27 +1497,21 @@ static void step_speed(int delta) {
   if (i >= SPEED_COUNT) i = SPEED_COUNT - 1;
   s_speed = SPEEDS[i];
   persist_write_int(PERSIST_KEY_SPEED, s_speed);
-  refresh_settings_screen();
+  refresh_setting_screen();
 }
 
-static void settings_up_click(ClickRecognizerRef r, void *ctx) {
+static void setting_up_click(ClickRecognizerRef r, void *ctx) {
   if (s_settings_speed) step_speed(1);
   else set_volume((int)s_volume + SPEAK_VOLUME_STEP);
 }
 
-static void settings_down_click(ClickRecognizerRef r, void *ctx) {
+static void setting_down_click(ClickRecognizerRef r, void *ctx) {
   if (s_settings_speed) step_speed(-1);
   else set_volume((int)s_volume - SPEAK_VOLUME_STEP);
 }
 
-// 長押しで「音量」と「話す速さ」を切り替える
-static void settings_select_long_click(ClickRecognizerRef r, void *ctx) {
-  s_settings_speed = !s_settings_speed;
-  refresh_settings_screen();
-}
-
 // 試しの声。読み上げ中なら止める
-static void settings_select_click(ClickRecognizerRef r, void *ctx) {
+static void setting_select_click(ClickRecognizerRef r, void *ctx) {
   if (pcm_player_stats()->state != PcmPlayerIdle) {
     speak_stop();
     return;
@@ -1510,35 +1522,103 @@ static void settings_select_click(ClickRecognizerRef r, void *ctx) {
   // UTF-8: "この音量で読み上げます。"
 }
 
-static void settings_back_click(ClickRecognizerRef r, void *ctx) {
-  show_screen(SCREEN_HOME);
+static void setting_back_click(ClickRecognizerRef r, void *ctx) {
+  show_screen(SCREEN_SETTINGS);
 }
 
-static void settings_click_config(void *ctx) {
-  window_single_click_subscribe(BUTTON_ID_SELECT, settings_select_click);
-  window_long_click_subscribe(BUTTON_ID_SELECT, 700, settings_select_long_click, NULL);
-  window_single_click_subscribe(BUTTON_ID_BACK, settings_back_click);
-  window_single_repeating_click_subscribe(BUTTON_ID_UP, 300, settings_up_click);
-  window_single_repeating_click_subscribe(BUTTON_ID_DOWN, 300, settings_down_click);
+static void setting_click_config(void *ctx) {
+  window_single_click_subscribe(BUTTON_ID_SELECT, setting_select_click);
+  window_single_click_subscribe(BUTTON_ID_BACK, setting_back_click);
+  window_single_repeating_click_subscribe(BUTTON_ID_UP, 300, setting_up_click);
+  window_single_repeating_click_subscribe(BUTTON_ID_DOWN, 300, setting_down_click);
 }
 
-static void refresh_settings_screen(void) {
+static void refresh_setting_screen(void) {
   static char val[8];
   if (s_settings_speed) {
     snprintf(val, sizeof(val), "%d.%02d", s_speed / 100, s_speed % 100);
   } else {
     snprintf(val, sizeof(val), "%d", (int)s_volume);
   }
-  text_layer_set_text(s_slot_title_layer, "\xe8\xa8\xad\xe5\xae\x9a");  // UTF-8: "設定"
+  text_layer_set_text(s_slot_title_layer, s_settings_speed
+    ? "\xe8\xa9\xb1\xe3\x81\x99\xe9\x80\x9f\xe3\x81\x95"   // UTF-8: "話す速さ"
+    : "\xe9\x9f\xb3\xe9\x87\x8f");  // UTF-8: "音量"
   text_layer_set_text(s_slot_time_layer, val);
   text_layer_set_text(s_slot_sub_layer, s_settings_speed
-    ? "\xe8\xa9\xb1\xe3\x81\x99\xe9\x80\x9f\xe3\x81\x95\xef\xbc\x88\xe9\x95\xb7\xe6\x8a\xbc\x3a\xe9\x9f\xb3\xe9\x87\x8f\xef\xbc\x89"   // UTF-8: "話す速さ（長押:音量）"
-    : "\xe8\xaa\xad\xe3\x81\xbf\xe4\xb8\x8a\xe3\x81\x92\xe3\x81\xae\xe9\x9f\xb3\xe9\x87\x8f\xef\xbc\x88\xe9\x95\xb7\xe6\x8a\xbc\x3a\xe9\x80\x9f\xe3\x81\x95\xef\xbc\x89");  // UTF-8: "読み上げの音量（長押:速さ）"
+    ? "\xe8\xaa\xad\xe3\x81\xbf\xe4\xb8\x8a\xe3\x81\x92\xe3\x81\xae\xe9\x80\x9f\xe3\x81\x95"   // UTF-8: "読み上げの速さ"
+    : "\xe8\xaa\xad\xe3\x81\xbf\xe4\xb8\x8a\xe3\x81\x92\xe3\x81\xae\xe9\x9f\xb3\xe9\x87\x8f");  // UTF-8: "読み上げの音量"
   text_layer_set_text(s_slot_hint_layer, "UP/DN:\xe5\xa4\x89\xe6\x9b\xb4 SEL:\xe8\xa9\xa6\xe3\x81\x99");
   // UTF-8: "UP/DN:変更 SEL:試す"
 }
 
+static void setting_open_volume(void) {
+  s_settings_speed = false;
+  show_screen(SCREEN_SETTING);
+}
+
+static void setting_open_speed(void) {
+  s_settings_speed = true;
+  show_screen(SCREEN_SETTING);
+}
+
+static const char *volume_subtitle(void) {
+  static char buf[8];
+  snprintf(buf, sizeof(buf), "%d", (int)s_volume);
+  return buf;
+}
+
+static const char *speed_subtitle(void) {
+  static char buf[12];
+  snprintf(buf, sizeof(buf), "%d.%02d\xe5\x80\x8d", s_speed / 100, s_speed % 100);
+  // UTF-8: "%d.%02d倍"
+  return buf;
+}
+
+// 設定の一覧（ADR-055）。項目の追加は配列への追記だけで済む
+static const MenuRow s_settings_rows[] = {
+  { "\xe9\x9f\xb3\xe9\x87\x8f", setting_open_volume, volume_subtitle, NULL },
+  // UTF-8: "音量"
+  { "\xe8\xa9\xb1\xe3\x81\x99\xe9\x80\x9f\xe3\x81\x95", setting_open_speed, speed_subtitle, NULL },
+  // UTF-8: "話す速さ"
+};
+
+static uint16_t settings_get_num_rows(MenuLayer *menu, uint16_t section, void *ctx) {
+  return ARRAY_LENGTH(s_settings_rows);
+}
+
+static void settings_draw_row(GContext *ctx, const Layer *cell_layer,
+                              MenuIndex *index, void *data) {
+  if (index->row >= ARRAY_LENGTH(s_settings_rows)) return;
+  const MenuRow *row = &s_settings_rows[index->row];
+  menu_cell_basic_draw(ctx, cell_layer, row->title, row->subtitle(), NULL);
+}
+
+static void settings_select_callback(MenuLayer *menu, MenuIndex *index, void *ctx) {
+  if (index->row < ARRAY_LENGTH(s_settings_rows)) s_settings_rows[index->row].callback();
+}
+
+static void settings_back_click(ClickRecognizerRef r, void *ctx) {
+  show_screen(SCREEN_HOME);
+}
+
+static void settings_up_click(ClickRecognizerRef r, void *ctx) {
+  menu_step(s_settings_menu_layer, ARRAY_LENGTH(s_settings_rows), -1);
+}
+
+static void settings_down_click(ClickRecognizerRef r, void *ctx) {
+  menu_step(s_settings_menu_layer, ARRAY_LENGTH(s_settings_rows), 1);
+}
+
+static void settings_click_config(void *ctx) {
+  if (s_settings_menu_ccp) s_settings_menu_ccp(ctx);
+  window_single_click_subscribe(BUTTON_ID_BACK, settings_back_click);
+  window_single_click_subscribe(BUTTON_ID_UP, settings_up_click);
+  window_single_click_subscribe(BUTTON_ID_DOWN, settings_down_click);
+}
+
+// HOME から開いたときは先頭の行から。値の画面から戻ったときは、選んでいた行のまま
 static void menu_item_settings(void) {
+  menu_layer_set_selected_index(s_settings_menu_layer, MenuIndex(0, 0), MenuRowAlignTop, false);
   show_screen(SCREEN_SETTINGS);
 }
 
@@ -1901,20 +1981,12 @@ static void home_back_click(ClickRecognizerRef r, void *ctx) {
   window_stack_remove(s_window, true);
 }
 
-// UP/DOWN は循環スクロールにする（最後の行で DOWN → 先頭へ、先頭の行で UP → 末尾へ）。
-// MenuLayer の既定の UP/DOWN（末尾/先頭で止まる）を上書きする。
 static void home_up_click(ClickRecognizerRef r, void *ctx) {
-  MenuIndex idx = menu_layer_get_selected_index(s_home_menu_layer);
-  idx.row = (idx.row == 0) ? (uint16_t)(home_row_count() - 1) : idx.row - 1;
-  // MenuRowAlignNone だと選択行が切り替わってもビューポートがスクロールせず、
-  // どの行が選ばれているか画面上わからなくなるため Center を指定する。
-  menu_layer_set_selected_index(s_home_menu_layer, idx, MenuRowAlignCenter, true);
+  menu_step(s_home_menu_layer, home_row_count(), -1);
 }
 
 static void home_down_click(ClickRecognizerRef r, void *ctx) {
-  MenuIndex idx = menu_layer_get_selected_index(s_home_menu_layer);
-  idx.row = (idx.row + 1 >= home_row_count()) ? 0 : idx.row + 1;
-  menu_layer_set_selected_index(s_home_menu_layer, idx, MenuRowAlignCenter, true);
+  menu_step(s_home_menu_layer, home_row_count(), 1);
 }
 
 static void home_click_config_provider(void *context) {
@@ -2047,12 +2119,23 @@ static void show_screen(Screen screen) {
       break;
 
     case SCREEN_SETTINGS:
-      refresh_settings_screen();
+      text_layer_set_text(s_slot_title_layer, "\xe8\xa8\xad\xe5\xae\x9a");  // UTF-8: "設定"
+      text_layer_set_text(s_slot_hint_layer, "SEL:\xe9\x81\xb8\xe3\x81\xb6 BACK:\xe6\x88\xbb\xe3\x82\x8b");  // UTF-8: "SEL:選ぶ BACK:戻る"
+      menu_layer_reload_data(s_settings_menu_layer);
+      layer_set_hidden(text_layer_get_layer(s_slot_title_layer), false);
+      layer_add_child(window_get_root_layer(s_window), menu_layer_get_layer(s_settings_menu_layer));
+      layer_set_hidden(text_layer_get_layer(s_slot_hint_layer), false);
+      window_set_click_config_provider_with_context(
+        s_window, settings_click_config, s_settings_menu_layer);
+      break;
+
+    case SCREEN_SETTING:
+      refresh_setting_screen();
       layer_set_hidden(text_layer_get_layer(s_slot_title_layer), false);
       layer_set_hidden(text_layer_get_layer(s_slot_time_layer), false);
       layer_set_hidden(text_layer_get_layer(s_slot_sub_layer), false);
       layer_set_hidden(text_layer_get_layer(s_slot_hint_layer), false);
-      window_set_click_config_provider(s_window, settings_click_config);
+      window_set_click_config_provider(s_window, setting_click_config);
       break;
 
     case SCREEN_ALARM:
@@ -2577,6 +2660,17 @@ static void window_load(Window *window) {
 
   s_slot_hint_layer = make_bottom_hint(root, bounds, "");
 
+  // ── Settings list ─────────────────────────────────────────────────────────
+  s_settings_menu_layer = menu_layer_create(GRect(0, content_top, bounds.size.w, content_h));
+  menu_layer_set_callbacks(s_settings_menu_layer, NULL, (MenuLayerCallbacks) {
+    .get_num_sections  = menu_get_num_sections,
+    .get_num_rows      = settings_get_num_rows,
+    .draw_row          = settings_draw_row,
+    .select_click      = settings_select_callback,
+  });
+  menu_layer_set_click_config_onto_window(s_settings_menu_layer, s_window);
+  s_settings_menu_ccp = window_get_click_config_provider(s_window);
+
   // ── Timer set picker (分秒ピッカー) ──────────────────────────────────────
   // 分・コロン・秒をまとめて画面中央に配置し、選択中フィールドのハイライト
   // (背景反転) が数字の幅にぴったり収まる（画面端まで伸びない）ようにする。
@@ -2660,6 +2754,7 @@ static void window_unload(Window *window) {
   text_layer_destroy(s_slot_time_layer);
   text_layer_destroy(s_slot_sub_layer);
   text_layer_destroy(s_slot_hint_layer);
+  menu_layer_destroy(s_settings_menu_layer);
 
   text_layer_destroy(s_tset_title_layer);
   text_layer_destroy(s_tset_min_layer);
