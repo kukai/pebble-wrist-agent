@@ -1866,6 +1866,7 @@ static void listen_select_click(ClickRecognizerRef ref, void *ctx) {
 }
 
 static void listen_back_click(ClickRecognizerRef ref, void *ctx) {
+  set_home_status("");       // 自分でやめたので、前の失敗の文も残さない
   show_screen(SCREEN_HOME);  // show_screen() が聞き取りを取り消す
 }
 
@@ -2436,6 +2437,23 @@ static void outbox_failed_handler(DictionaryIterator *iter, AppMessageResult rea
 // ---------------------------------------------------------------------------
 // Dictation callback
 // ---------------------------------------------------------------------------
+// 標準の音声入力が文字を返さずに終わったとき、HOME の帯に出す文。BACK でやめたのは本人の操作なので、何も出さない
+static const char *dictation_end_text(DictationSessionStatus status) {
+  switch (status) {
+    case DictationSessionStatusFailureTranscriptionRejected:
+    case DictationSessionStatusFailureTranscriptionRejectedWithError:  // 一度失敗したあとに BACK
+      return "";
+    case DictationSessionStatusFailureNoSpeechDetected:
+      return "\xe5\xa3\xb0\xe3\x82\x92\xe8\x81\x9e\xe3\x81\x8d\xe5\x8f\x96\xe3\x82\x8c\xe3\x81\x9a";  // UTF-8: "声を聞き取れず"
+    case DictationSessionStatusFailureConnectivityError:
+      return "\xe9\x80\x9a\xe4\xbf\xa1\xe3\x82\xa8\xe3\x83\xa9\xe3\x83\xbc";  // UTF-8: "通信エラー"
+    case DictationSessionStatusFailureDisabled:
+      return "\xe9\x9f\xb3\xe5\xa3\xb0\xe5\x85\xa5\xe5\x8a\x9b\xe3\x81\x8c\xe3\x82\xaa\xe3\x83\x95";  // UTF-8: "音声入力がオフ"
+    default:
+      return "\xe8\xaa\x8d\xe8\xad\x98\xe5\xa4\xb1\xe6\x95\x97\xe3\x80\x82\xe5\x86\x8d\xe8\xa9\xa6\xe8\xa1\x8c\xe3\x82\x92";  // UTF-8: "認識失敗。再試行を"
+  }
+}
+
 static void dictation_session_callback(DictationSession *session,
                                        DictationSessionStatus status,
                                        char *transcription,
@@ -2444,7 +2462,7 @@ static void dictation_session_callback(DictationSession *session,
     copy_utf8(s_query_buf, transcription, QUERY_BUF_SIZE);
     heard_start();
   } else {
-    set_home_status("認識失敗。再試行を");
+    set_home_status(dictation_end_text(status));
     show_screen(SCREEN_HOME);
   }
 }
