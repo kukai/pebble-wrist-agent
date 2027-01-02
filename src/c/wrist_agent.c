@@ -50,7 +50,7 @@
 
 // 聞き取った文を見せてから自動で送るまでの時間（ADR-047）
 #define HEARD_WAIT_MS       2000
-#define HEARD_BAR_HEIGHT    10
+#define HEARD_BAR_HEIGHT    6
 
 // 自前の聞き取り（ADR-051）。どちらも PKJS から何も届かないときの保険で、ふだんは PKJS が先に終える
 #define LISTEN_TIMEOUT_MS     25000  // 許可待ち・聞き取り（PKJS の上限は 15 秒）
@@ -263,7 +263,20 @@ static Window      *s_window;
 
 // Flow
 static Layer       *s_flow_layer;
-static TextLayer   *s_flow_strip_layer;
+
+// 上下の帯（ADR-068）。左上は今いる所、右上は時計、左下は状態、右下は押せるボタン。場所はいつも変えない
+#define HEAD_H      26  // 下端の 2px は線
+#define STRIP_H     28  // 上端の 2px は線
+#define COLOR_LIVE  GColorOrange  // 色はこれだけ。聞き取り・読み上げ・残り時間など、動いているものに使う
+static Layer       *s_head_layer;
+static Layer       *s_strip_layer;
+static struct {
+  char        state[64];
+  const char *key;   // ボタンの名前。NULL なら右下を出さない
+  const char *act;   // そのボタンですること
+  bool        live;  // 音が動いている（聞き取り・読み上げ）。帯を黒地にする
+  bool        dot;   // 動いている印。live ならいつも付く
+} s_strip;
 
 // Home。隠したレイヤーにもタッチは当たる。メニューは流れや設定の一覧と重なる位置なので、
 // 出していない間は隠すのでなく画面から外す（設定の一覧も同じ）
@@ -919,18 +932,24 @@ static void set_answer_style_content(const char *title, const char *body, const 
 // ---------------------------------------------------------------------------
 // やり取りを古い順に縦につなぎ、最後に「新しい話」の場所を置いた 1 枚の絵を、上下に動かして見せる。
 // 見ている話は上端にそろえる。ただし下が余るときは、余らないところまで下げて、前の話の終わりを見せる。
-#define FLOW_TOP         24   // 時刻の行。この下に流れを描く
+#define FLOW_TOP         32   // 上の帯（26px）の下から、少し空けて描く
 #define FLOW_MARGIN      6
 #define FLOW_BUBBLE_W    166  // 質問の字の幅の上限
 #define FLOW_BUBBLE_PAD  7
-#define FLOW_Q_EXTRA     12   // 質問の字の高さに足す、吹き出しの余白と、答えまでの間
+#define FLOW_Q_EXTRA     10   // 質問の字の高さに足す、吹き出しの余白と、答えまでの間
 #define FLOW_A_EXTRA     10   // 答えの字の下から、区切りの線まで
 #define FLOW_GAP         10   // 区切りの線から、次の話まで
-#define FLOW_NEW_H       62   // 「新しい話」の場所の高さ
+#define FLOW_LEAD        32   // 上に何もない「新しい話」と聞き取り中は、これだけ下げて描く
+#define FLOW_NEW_H       82   // 「新しい話」の場所の高さ（操作の案内つき）
+#define FLOW_NEXT_H      24   // 見ている話の下に見える「新しい話」
+#define FLOW_KEY_H       22   // 操作の案内 1 行
+#define FLOW_KEY_GAP     8    // 操作の案内と、その上の字との間
+#define FLOW_KEY_X       56   // ボタンの名前の後ろ、することを書く位置
 #define FLOW_STEP        96   // 長い答えを 1 回で送る量（4 行分）
 #define FLOW_TIE_H       24   // 「続き: ...」の行（ADR-061）
-#define FLOW_CARD_H      72   // タイマー/SW のカード（ADR-060）
-#define FLOW_CARD_DONE_H 54   // 終わったタイマーのカード
+#define FLOW_CARD_H      72   // 動いているタイマー（ADR-060）。下の 4px は残りの線
+#define FLOW_CARD_SW_H   64   // ストップウォッチ。線はない
+#define FLOW_CARD_DONE_H 46   // 終わったもの
 #define FLOW_CARD_GAP    6
 
 static GRect flow_bounds(void) {
@@ -956,7 +975,8 @@ static const char *flow_answer_font(int i) {
 }
 
 static int16_t flow_card_h(const Card *card) {
-  return card_slot(card) ? FLOW_CARD_H : FLOW_CARD_DONE_H;
+  const Slot *slot = card_slot(card);
+  return !slot ? FLOW_CARD_DONE_H : slot->kind == SLOT_TIMER ? FLOW_CARD_H : FLOW_CARD_SW_H;
 }
 
 // 1 件のカード全部の高さ。終わると変わるので、覚えずに毎回数える
@@ -978,22 +998,39 @@ static const FlowSize *flow_size(int i) {
   return size;
 }
 
+// 操作の案内。ボタンの名前と、押すとすること
+typedef struct {
+  const char *key;
+  const char *act;
+} KeyHint;
+static const KeyHint KEYS_NEW[] = {
+  { "UP",   "\xe5\x89\x8d\xe3\x81\xae\xe8\xa9\xb1" },  // UTF-8: "前の話"
+  { "DOWN", "\xe6\xa9\x9f\xe8\x83\xbd" },  // UTF-8: "機能"
+};
+static const KeyHint KEYS_LISTEN[] = {
+  { "SEL",  "\xe7\xb5\x82\xe3\x82\x8f\xe3\x82\x8b" },  // UTF-8: "終わる"
+  { "BACK", "\xe3\x82\x84\xe3\x82\x81\xe3\x82\x8b" },  // UTF-8: "やめる"
+};
+static const KeyHint KEYS_STT_FAIL[] = { { "BACK", "\xe8\xa8\x80\xe3\x81\x84\xe7\x9b\xb4\xe3\x81\x99" } };  // UTF-8: "言い直す"
+static const KeyHint KEYS_ASK_FAIL[] = { { "BACK", "\xe8\xb3\xaa\xe5\x95\x8f\xe3\x82\x92\xe6\x8d\xa8\xe3\x81\xa6\xe3\x82\x8b" } };  // UTF-8: "質問を捨てる"
+
 // 話している途中の 1 件（ADR-059）。「新しい話」の場所の代わりに描く
 typedef struct {
-  const char *q;     // 吹き出しの字
+  const char *q;     // 吹き出しの字。まだなければ ""
   const char *a;     // その下の字。なければ ""
   const char *sub;   // さらに下の小さい字。なければ ""
-  bool        failed;
+  const KeyHint *keys;  // いちばん下の、操作の案内
+  int         key_count;
   FlowSize    size;
   int16_t     sub_h;
 } FlowAsk;
 static FlowAsk s_flow_ask;
 
-static void flow_ask_set(const char *q, const char *a, const char *sub, bool failed) {
+static void flow_ask_set(const char *q, const char *a, const char *sub, const KeyHint *keys, int key_count) {
   s_flow_ask = (FlowAsk){
-    .q = q, .a = a, .sub = sub, .failed = failed,
+    .q = q, .a = a, .sub = sub, .keys = keys, .key_count = key_count,
     .size = {
-      .q = flow_text_size(q, FONT_KEY_GOTHIC_18, FLOW_BUBBLE_W),
+      .q = q[0] ? flow_text_size(q, FONT_KEY_GOTHIC_18, FLOW_BUBBLE_W) : GSizeZero,
       .a_h = a[0] ? flow_text_size(a, FONT_KEY_GOTHIC_24_BOLD, flow_text_w()).h : 0,
     },
     .sub_h = sub[0] ? flow_text_size(sub, FONT_KEY_GOTHIC_18, flow_text_w()).h + 4 : 0,  // 4 = 上の字との間
@@ -1006,26 +1043,25 @@ static void flow_ask_refresh(void) {
     case SCREEN_LISTEN:
       // 聞き取り中は、画面の下にシステムの「Listening」が出て帯を隠すので、操作は帯の上に書く
       if (s_listen == ListenOn) {
-        flow_ask_set("...", "\xe8\xa9\xb1\xe3\x81\x97\xe3\x81\xa6\xe3\x81\x8f\xe3\x81\xa0\xe3\x81\x95\xe3\x81\x84", "SEL:\xe7\xb5\x82\xe3\x82\x8f\xe3\x82\x8b  BACK:\xe3\x82\x84\xe3\x82\x81\xe3\x82\x8b", false);
-        // UTF-8: "話してください" / "SEL:終わる  BACK:やめる"
+        flow_ask_set("", "\xe8\xa9\xb1\xe3\x81\x97\xe3\x81\xa6\xe3\x81\x8f\xe3\x81\xa0\xe3\x81\x95\xe3\x81\x84", "", KEYS_LISTEN, ARRAY_LENGTH(KEYS_LISTEN));  // UTF-8: "話してください"
       } else {
-        flow_ask_set("...", "\xe6\xba\x96\xe5\x82\x99\xe4\xb8\xad...", "", false);  // UTF-8: "準備中..."
+        flow_ask_set("", "\xe6\xba\x96\xe5\x82\x99\xe4\xb8\xad...", "", NULL, 0);  // UTF-8: "準備中..."
       }
       break;
     case SCREEN_TRANSCRIBE:
-      flow_ask_set("...", "\xe6\x96\x87\xe5\xad\x97\xe3\x81\xab\xe3\x81\x97\xe3\x81\xa6\xe3\x81\x84\xe3\x81\xbe\xe3\x81\x99...", "", false);  // UTF-8: "文字にしています..."
+      flow_ask_set("", "\xe6\x96\x87\xe5\xad\x97\xe3\x81\xab\xe3\x81\x97\xe3\x81\xa6\xe3\x81\x84\xe3\x81\xbe\xe3\x81\x99...", "", NULL, 0);  // UTF-8: "文字にしています..."
       break;
     case SCREEN_STT_FAIL:
-      flow_ask_set("...", "\xe6\x96\x87\xe5\xad\x97\xe3\x81\xab\xe3\x81\xa7\xe3\x81\x8d\xe3\x81\x9a", s_stt_err, true);  // UTF-8: "文字にできず"
+      flow_ask_set("", "\xe6\x96\x87\xe5\xad\x97\xe3\x81\xab\xe3\x81\xa7\xe3\x81\x8d\xe3\x81\x9a", s_stt_err, KEYS_STT_FAIL, ARRAY_LENGTH(KEYS_STT_FAIL));  // UTF-8: "文字にできず"
       break;
     case SCREEN_HEARD:
-      flow_ask_set(s_query_buf, "", "", false);
+      flow_ask_set(s_query_buf, "", "", NULL, 0);
       break;
     case SCREEN_LOADING:
-      flow_ask_set(s_query_buf, "\xe8\x80\x83\xe3\x81\x88\xe4\xb8\xad...", "", false);  // UTF-8: "考え中..."
+      flow_ask_set(s_query_buf, "\xe8\x80\x83\xe3\x81\x88\xe4\xb8\xad...", "", NULL, 0);  // UTF-8: "考え中..."
       break;
     case SCREEN_ASK_FAIL:
-      flow_ask_set(s_query_buf, s_ask_err, "", true);
+      flow_ask_set(s_query_buf, s_ask_err, "", KEYS_ASK_FAIL, ARRAY_LENGTH(KEYS_ASK_FAIL));
       break;
     default:
       break;
@@ -1080,9 +1116,11 @@ static bool flow_in_talk(int i) {
 
 static int16_t flow_height(int i) {
   if (i >= s_hist_len && screen_is_asking(s_current_screen)) {
-    return flow_tie_h(i) + s_flow_ask.size.q.h + FLOW_Q_EXTRA + s_flow_ask.size.a_h + s_flow_ask.sub_h + FLOW_A_EXTRA;
+    const FlowAsk *ask = &s_flow_ask;
+    return flow_tie_h(i) + (ask->q[0] ? ask->size.q.h + FLOW_Q_EXTRA : 0) + ask->size.a_h + ask->sub_h +
+           (ask->key_count ? FLOW_KEY_GAP + ask->key_count * FLOW_KEY_H : 0) + FLOW_A_EXTRA;
   }
-  if (i >= s_hist_len) return FLOW_NEW_H;
+  if (i >= s_hist_len) return i == flow_view() ? FLOW_NEW_H : FLOW_NEXT_H;
   const FlowSize *size = flow_size(i);
   return flow_tie_h(i) + size->q.h + FLOW_Q_EXTRA + flow_cards_h(i) + size->a_h + FLOW_A_EXTRA + FLOW_GAP;
 }
@@ -1106,51 +1144,63 @@ static int16_t flow_anchor(void) {
   if (below >= view_h) return FLOW_TOP - (view == s_hist_view ? s_flow_scroll : 0);
   int16_t room = view_h - below;
   int16_t above = 0;
-  for (int i = view - 1, first = flow_first(); i >= first && above < room; i--) above += flow_height(i);
+  int first = flow_first();
+  // 「新しい話」と、まだ質問のない聞き取り中で、上に何もないとき
+  if (view == s_hist_len && first == view && !(screen_is_asking(s_current_screen) && s_flow_ask.q[0])) {
+    return FLOW_TOP + FLOW_LEAD;
+  }
+  for (int i = view - 1; i >= first && above < room; i--) above += flow_height(i);
   return FLOW_TOP + (above < room ? above : room);
 }
 
 static void flow_draw_bubble(GContext *ctx, const char *text, GSize size, int16_t y, bool current) {
   int16_t w = size.w + FLOW_BUBBLE_PAD * 2;
-  GRect bubble = GRect(flow_bounds().size.w - w - FLOW_MARGIN, y, w, size.h + 8);
-  if (current) {
-    graphics_context_set_fill_color(ctx, GColorLightGray);
-    graphics_fill_rect(ctx, bubble, 8, GCornersAll);
-  } else {
-    graphics_context_set_stroke_color(ctx, GColorLightGray);
-    graphics_draw_round_rect(ctx, bubble, 8);
-  }
+  GRect bubble = GRect(flow_bounds().size.w - w - FLOW_MARGIN, y, w, size.h + 6);
+  graphics_context_set_stroke_color(ctx, current ? GColorBlack : GColorLightGray);
+  graphics_draw_round_rect(ctx, bubble, 3);
   graphics_context_set_text_color(ctx, current ? GColorBlack : GColorDarkGray);
   graphics_draw_text(ctx, text, fonts_get_system_font(FONT_KEY_GOTHIC_18),
-                     GRect(bubble.origin.x + FLOW_BUBBLE_PAD, y, FLOW_BUBBLE_W, size.h + 8),  // 測ったときと同じ幅
+                     GRect(bubble.origin.x + FLOW_BUBBLE_PAD, y - 1, FLOW_BUBBLE_W, size.h + 8),  // 測ったときと同じ幅
                      GTextOverflowModeWordWrap, GTextAlignmentLeft, NULL);
+}
+
+static void flow_draw_keys(GContext *ctx, const KeyHint *keys, int count, int16_t y) {
+  graphics_context_set_text_color(ctx, GColorBlack);
+  for (int i = 0; i < count; i++, y += FLOW_KEY_H) {
+    graphics_draw_text(ctx, keys[i].key, fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD),
+                       GRect(FLOW_MARGIN, y, FLOW_KEY_X - FLOW_MARGIN, FLOW_KEY_H),
+                       GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
+    graphics_draw_text(ctx, keys[i].act, fonts_get_system_font(FONT_KEY_GOTHIC_18),
+                       GRect(FLOW_KEY_X, y, flow_bounds().size.w - FLOW_KEY_X, FLOW_KEY_H),
+                       GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
+  }
 }
 
 static void flow_draw_ask(GContext *ctx, int16_t y) {
   const FlowAsk *ask = &s_flow_ask;
-  flow_draw_bubble(ctx, ask->q, ask->size.q, y, true);
-  y += ask->size.q.h + FLOW_Q_EXTRA;
-  graphics_context_set_text_color(ctx, ask->failed ? GColorDarkCandyAppleRed : GColorDarkGray);
+  if (ask->q[0]) {
+    flow_draw_bubble(ctx, ask->q, ask->size.q, y, true);
+    y += ask->size.q.h + FLOW_Q_EXTRA;
+  }
+  graphics_context_set_text_color(ctx, GColorBlack);
   if (ask->a[0]) {
     graphics_draw_text(ctx, ask->a, fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD),
                        GRect(FLOW_MARGIN, y, flow_text_w(), ask->size.a_h + 8),
                        GTextOverflowModeWordWrap, GTextAlignmentLeft, NULL);
   }
+  y += ask->size.a_h;
   if (ask->sub[0]) {
     graphics_draw_text(ctx, ask->sub, fonts_get_system_font(FONT_KEY_GOTHIC_18),
-                       GRect(FLOW_MARGIN, y + ask->size.a_h + 4, flow_text_w(), ask->sub_h + 8),
+                       GRect(FLOW_MARGIN, y + 4, flow_text_w(), ask->sub_h + 8),
                        GTextOverflowModeWordWrap, GTextAlignmentLeft, NULL);
   }
+  flow_draw_keys(ctx, ask->keys, ask->key_count, y + ask->sub_h + FLOW_KEY_GAP);
 }
 
 // 動いている間（止めている間も）は残り・経過の時間、終わったら終わった時刻
 static void flow_draw_card(GContext *ctx, const Card *card, int16_t y) {
   const Slot *slot = card_slot(card);
-  GRect box = GRect(FLOW_MARGIN, y, flow_text_w(), flow_card_h(card));
-  int16_t text_w = box.size.w - 16;
-  graphics_context_set_stroke_color(ctx, slot ? GColorBlack : GColorLightGray);
-  graphics_draw_round_rect(ctx, box, 8);
-  graphics_draw_round_rect(ctx, GRect(box.origin.x + 1, y + 1, box.size.w - 2, box.size.h - 2), 7);
+  int16_t w = flow_text_w();
 
   char title[64];
   // ストップウォッチは、名前があると 1 行に収まらないので短く書く
@@ -1159,21 +1209,23 @@ static void flow_draw_card(GContext *ctx, const Card *card, int16_t y) {
                                       : "\xe3\x82\xb9\xe3\x83\x88\xe3\x83\x83\xe3\x83\x97\xe3\x82\xa6\xe3\x82\xa9\xe3\x83\x83\xe3\x83\x81";  // UTF-8: "ストップウォッチ"
   snprintf(title, sizeof(title), "%s%s%s%s", name, card->label[0] ? " " : "", card->label,
            slot && !slot->running ? "(\xe5\x81\x9c\xe6\xad\xa2)" : "");  // UTF-8: "(停止)"
-  graphics_context_set_text_color(ctx, GColorDarkGray);
+  graphics_context_set_text_color(ctx, slot ? GColorBlack : GColorDarkGray);
   graphics_draw_text(ctx, title, fonts_get_system_font(FONT_KEY_GOTHIC_18),
-                     GRect(box.origin.x + 8, y + 1, text_w, 22),
+                     GRect(FLOW_MARGIN, y, w, 22),
                      GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
 
   char text[40];
-  GRect text_box = GRect(box.origin.x + 8, y + 18, text_w, 50);
   if (slot) {
     int32_t seconds = slot_display_seconds(slot);
     format_hms(text, sizeof(text), seconds);
-    graphics_context_set_text_color(ctx, GColorBlack);
-    // 10 時間を超えると、大きい字では収まらない
-    graphics_draw_text(ctx, text, fonts_get_system_font(seconds < 36000 ? FONT_KEY_BITHAM_42_BOLD
-                                                                       : FONT_KEY_BITHAM_30_BLACK),
-                       text_box, GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
+    graphics_draw_text(ctx, text, fonts_get_system_font(FONT_KEY_LECO_42_NUMBERS), GRect(FLOW_MARGIN, y + 16, w, 50),
+                       GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
+    if (slot->kind == SLOT_TIMER && slot->duration > 0) {  // 残りの割合
+      graphics_context_set_fill_color(ctx, GColorLightGray);
+      graphics_fill_rect(ctx, GRect(FLOW_MARGIN, y + 66, w, 4), 0, GCornerNone);
+      graphics_context_set_fill_color(ctx, slot->running ? COLOR_LIVE : GColorDarkGray);
+      graphics_fill_rect(ctx, GRect(FLOW_MARGIN, y + 66, (int16_t)((int64_t)w * seconds / slot->duration), 4), 0, GCornerNone);
+    }
     return;
   }
   if (card->end_ts) {
@@ -1184,7 +1236,8 @@ static void flow_draw_card(GContext *ctx, const Card *card, int16_t y) {
     strcpy(text, card->kind == SLOT_TIMER ? "\xe5\x8f\x96\xe3\x82\x8a\xe6\xb6\x88\xe3\x81\x97\xe3\x81\xbe\xe3\x81\x97\xe3\x81\x9f"      // UTF-8: "取り消しました"
                                           : "\xe3\x83\xaa\xe3\x82\xbb\xe3\x83\x83\xe3\x83\x88\xe3\x81\x97\xe3\x81\xbe\xe3\x81\x97\xe3\x81\x9f");  // UTF-8: "リセットしました"
   }
-  graphics_draw_text(ctx, text, fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD), text_box,
+  graphics_draw_text(ctx, text, fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD),
+                     GRect(FLOW_MARGIN, y + 16, w, 30),
                      GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
 }
 
@@ -1212,17 +1265,12 @@ static void flow_draw_entry(GContext *ctx, int i, int16_t y) {
   if (i >= s_hist_len) {
     graphics_context_set_text_color(ctx, current ? GColorBlack : GColorLightGray);
     graphics_draw_text(ctx, "\xe6\x96\xb0\xe3\x81\x97\xe3\x81\x84\xe8\xa9\xb1",  // UTF-8: "新しい話"
-                       fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD),
-                       GRect(FLOW_MARGIN, y, b.size.w - FLOW_MARGIN * 2, 30),
+                       fonts_get_system_font(current ? FONT_KEY_GOTHIC_24_BOLD : FONT_KEY_GOTHIC_18),
+                       GRect(FLOW_MARGIN, current ? y : y - 4, flow_text_w(), 30),
                        GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
     if (!current) return;
-    graphics_context_set_text_color(ctx, GColorDarkGray);
-    graphics_draw_text(ctx, s_hist_len > 0
-                         ? "\xe4\xb8\x8a:\xe5\x89\x8d\xe3\x81\xae\xe8\xa9\xb1  \xe4\xb8\x8b:\xe6\xa9\x9f\xe8\x83\xbd"   // UTF-8: "上:前の話  下:機能"
-                         : "\xe4\xb8\x8b:\xe6\xa9\x9f\xe8\x83\xbd",               // UTF-8: "下:機能"
-                       fonts_get_system_font(FONT_KEY_GOTHIC_18),
-                       GRect(FLOW_MARGIN, y + 30, b.size.w - FLOW_MARGIN * 2, 24),
-                       GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
+    int skip = s_hist_len > 0 ? 0 : 1;  // 履歴がなければ「UP 前の話」は出さない
+    flow_draw_keys(ctx, KEYS_NEW + skip, ARRAY_LENGTH(KEYS_NEW) - skip, y + 28 + FLOW_KEY_GAP);
     return;
   }
 
@@ -1291,21 +1339,104 @@ static void flow_draw(Layer *layer, GContext *ctx) {
     y -= flow_height(i);
     flow_draw_entry(ctx, i, y);
   }
+}
 
-  // 時刻の行は、流れの上に重ねて描く
+// 上の帯。流れに重ねて描くので、地も塗る
+static void head_draw(Layer *layer, GContext *ctx) {
+  GRect b = layer_get_bounds(layer);
   graphics_context_set_fill_color(ctx, GColorWhite);
-  graphics_fill_rect(ctx, GRect(0, 0, b.size.w, FLOW_TOP - 2), 0, GCornerNone);
-  char now[12];
-  clock_copy_time_string(now, sizeof(now));
-  graphics_context_set_text_color(ctx, GColorDarkGray);
-  graphics_draw_text(ctx, now, fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD),
-                     GRect(0, -2, b.size.w - FLOW_MARGIN, 24),
-                     GTextOverflowModeTrailingEllipsis, GTextAlignmentRight, NULL);
+  graphics_fill_rect(ctx, b, 0, GCornerNone);
+
+  const char *tag = "Wrist Agent";
+  char num[12] = "";
+  if (screen_is_asking(s_current_screen)) {
+    tag = s_ask_prev ? "\xe7\xb6\x9a\xe3\x81\x8d" : "\xe6\x96\xb0\xe3\x81\x97\xe3\x81\x84\xe8\xa9\xb1";  // UTF-8: "続き" / "新しい話"
+  } else if (s_hist_view < s_hist_len) {
+    tag = "\xe4\xbc\x9a\xe8\xa9\xb1";  // UTF-8: "会話"
+    snprintf(num, sizeof(num), "%d", s_hist_view + 1);
+  }
+  int16_t tag_w = flow_text_size(tag, FONT_KEY_GOTHIC_18, b.size.w).w + 10;
+  graphics_context_set_fill_color(ctx, GColorBlack);
+  graphics_fill_rect(ctx, GRect(0, 0, tag_w, HEAD_H), 0, GCornerNone);
+  graphics_fill_rect(ctx, GRect(0, HEAD_H - 2, b.size.w, 2), 0, GCornerNone);
+  graphics_context_set_text_color(ctx, GColorWhite);
+  graphics_draw_text(ctx, tag, fonts_get_system_font(FONT_KEY_GOTHIC_18), GRect(5, 0, tag_w, HEAD_H),
+                     GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
+
+  char now[8];
+  time_t t = time(NULL);
+  strftime(now, sizeof(now), clock_is_24h_style() ? "%H:%M" : "%I:%M", localtime(&t));
+  const char *digits = !clock_is_24h_style() && now[0] == '0' ? now + 1 : now;
+  graphics_context_set_text_color(ctx, GColorBlack);
+  graphics_draw_text(ctx, num, fonts_get_system_font(FONT_KEY_LECO_20_BOLD_NUMBERS),
+                     GRect(tag_w + 6, -1, 40, HEAD_H), GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
+  graphics_draw_text(ctx, digits, fonts_get_system_font(FONT_KEY_LECO_20_BOLD_NUMBERS),
+                     GRect(0, -1, b.size.w - 5, HEAD_H), GTextOverflowModeTrailingEllipsis, GTextAlignmentRight, NULL);
+}
+
+// 右下のボタンの幅
+static int16_t strip_button_w(char *text, size_t size) {
+  if (!s_strip.key) return 0;
+  snprintf(text, size, "%s %s", s_strip.key, s_strip.act);
+  return flow_text_size(text, FONT_KEY_GOTHIC_18, 200).w + 10;
+}
+
+static void strip_draw(Layer *layer, GContext *ctx) {
+  GRect b = layer_get_bounds(layer);
+  GColor ground = s_strip.live ? GColorBlack : GColorWhite;
+  GColor ink = s_strip.live ? GColorWhite : GColorBlack;
+  graphics_context_set_fill_color(ctx, ground);
+  graphics_fill_rect(ctx, b, 0, GCornerNone);
+  graphics_context_set_fill_color(ctx, GColorBlack);
+  graphics_fill_rect(ctx, GRect(0, 0, b.size.w, 2), 0, GCornerNone);
+
+  char button[40];
+  int16_t right = b.size.w - strip_button_w(button, sizeof(button));
+  if (s_strip.key) {
+    graphics_context_set_fill_color(ctx, ink);
+    graphics_fill_rect(ctx, GRect(right, 2, b.size.w - right, b.size.h - 2), 0, GCornerNone);
+    graphics_context_set_text_color(ctx, ground);
+    graphics_draw_text(ctx, button, fonts_get_system_font(FONT_KEY_GOTHIC_18), GRect(right + 5, 3, b.size.w, 24),
+                       GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
+  }
+  int16_t x = 6;
+  if (s_strip.dot) {
+    graphics_context_set_fill_color(ctx, COLOR_LIVE);
+    graphics_fill_rect(ctx, GRect(x, 10, 8, 8), 0, GCornerNone);
+    x += 14;
+  }
+  graphics_context_set_text_color(ctx, ink);
+  graphics_draw_text(ctx, s_strip.state, fonts_get_system_font(FONT_KEY_GOTHIC_18), GRect(x, 3, right - x - 2, 24),
+                     GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
+}
+
+static void strip_set(const char *state, const char *key, const char *act) {
+  copy_utf8(s_strip.state, state, sizeof(s_strip.state));
+  s_strip.key = key;
+  s_strip.act = act;
+  s_strip.live = s_strip.dot = false;
+  layer_mark_dirty(s_strip_layer);
+}
+
+static void strip_set_live(const char *state, const char *key, const char *act) {
+  strip_set(state, key, act);
+  s_strip.live = s_strip.dot = true;
+}
+
+// 知らせ。ボタンと並べて入りきらなければ、知らせを優先してボタンを出さない
+static void strip_set_note(const char *note, const char *key, const char *act) {
+  strip_set(note, key, act);
+  char button[40];
+  int16_t room = layer_get_bounds(s_strip_layer).size.w - 8 - strip_button_w(button, sizeof(button));
+  GSize size = graphics_text_layout_get_content_size(note, fonts_get_system_font(FONT_KEY_GOTHIC_18),
+                                                     GRect(0, 0, 1000, 40), GTextOverflowModeWordWrap, GTextAlignmentLeft);
+  if (size.w > room) s_strip.key = NULL;
 }
 
 static void refresh_flow(void) {
   flow_ask_refresh();
   layer_mark_dirty(s_flow_layer);
+  layer_mark_dirty(s_head_layer);
   refresh_flow_strip();
 }
 
@@ -2151,7 +2282,8 @@ static void tick_handler(struct tm *tick_time, TimeUnits units_changed) {
     for (int i = 0; i < SLOT_COUNT; i++) {
       if (s_slots[i].kind != SLOT_EMPTY && s_slots[i].running && flow_shows_slot(&s_slots[i])) card = true;
     }
-    if (card || (units_changed & MINUTE_UNIT)) layer_mark_dirty(s_flow_layer);  // カードの時間と、右上の時刻
+    if (card) layer_mark_dirty(s_flow_layer);
+    if (units_changed & MINUTE_UNIT) layer_mark_dirty(s_head_layer);  // 右上の時刻
     refresh_flow_strip();
   }
 }
@@ -2176,7 +2308,8 @@ static void update_tick(void) {
 // ---------------------------------------------------------------------------
 static void hide_all_screens(void) {
   layer_set_hidden(s_flow_layer, true);
-  layer_set_hidden(text_layer_get_layer(s_flow_strip_layer), true);
+  layer_set_hidden(s_head_layer, true);
+  layer_set_hidden(s_strip_layer, true);
   layer_set_hidden(text_layer_get_layer(s_home_title_layer), true);
   layer_remove_from_parent(menu_layer_get_layer(s_home_menu_layer));
   layer_set_hidden(text_layer_get_layer(s_home_status_layer), true);
@@ -2540,7 +2673,7 @@ static void heard_bar_draw(Layer *layer, GContext *ctx) {
   graphics_context_set_fill_color(ctx, GColorWhite);
   graphics_fill_rect(ctx, b, 0, GCornerNone);
   b.size.w = (int16_t)((int32_t)b.size.w * s_heard_left / ANIMATION_NORMALIZED_MAX);
-  graphics_context_set_fill_color(ctx, GColorCobaltBlue);
+  graphics_context_set_fill_color(ctx, COLOR_LIVE);
   graphics_fill_rect(ctx, b, 0, GCornerNone);
 }
 
@@ -2896,7 +3029,8 @@ static void show_screen(Screen screen) {
   if (screen_is_flow(screen)) {
     refresh_flow();
     layer_set_hidden(s_flow_layer, false);
-    layer_set_hidden(text_layer_get_layer(s_flow_strip_layer), false);
+    layer_set_hidden(s_head_layer, false);
+    layer_set_hidden(s_strip_layer, false);
   }
 
   switch (screen) {
@@ -3264,67 +3398,92 @@ static void speak_send(const char *text) {
   refresh_flow_strip();
 }
 
-// 流れの下の帯。読み上げの状態、失敗などの文、動いているタイマー、操作の案内の順に優先する
-static void flow_strip_set(const char *text, GColor background, GColor color) {
-  text_layer_set_background_color(s_flow_strip_layer, background);
-  text_layer_set_text_color(s_flow_strip_layer, color);
-  text_layer_set_text(s_flow_strip_layer, text);
-}
-
 // 話している途中の帯（ADR-059）
 static void refresh_ask_strip(void) {
-  const char *text = "BACK:\xe3\x82\x84\xe3\x82\x81\xe3\x82\x8b";  // UTF-8: "BACK:やめる"
-  if (s_current_screen == SCREEN_LISTEN && s_listen == ListenOn) {
-    flow_strip_set("\xe8\x81\x9e\xe3\x81\x84\xe3\x81\xa6\xe3\x81\x84\xe3\x81\xbe\xe3\x81\x99", GColorDarkCandyAppleRed, GColorWhite);  // UTF-8: "聞いています"
-    return;
+  const char *cancel = "\xe3\x82\x84\xe3\x82\x81\xe3\x82\x8b";  // UTF-8: "やめる"
+  switch (s_current_screen) {
+    case SCREEN_LISTEN:
+      if (s_listen == ListenOn) {
+        strip_set_live("\xe8\x81\x9e\xe3\x81\x8d\xe5\x8f\x96\xe3\x82\x8a\xe4\xb8\xad", "SEL", "\xe7\xb5\x82\xe3\x82\x8f\xe3\x82\x8b");  // UTF-8: "聞き取り中" / "終わる"
+      } else {
+        strip_set("\xe6\xba\x96\xe5\x82\x99\xe4\xb8\xad", "BACK", cancel);  // UTF-8: "準備中"
+      }
+      break;
+    case SCREEN_TRANSCRIBE:
+      strip_set("\xe5\xa4\x89\xe6\x8f\x9b\xe4\xb8\xad", "BACK", cancel);  // UTF-8: "変換中"
+      break;
+    case SCREEN_HEARD:
+      strip_set("BACK \xe7\x9b\xb4\xe3\x81\x99", "SEL", "\xe9\x80\x81\xe3\x82\x8b");  // UTF-8: "直す" / "送る"
+      break;
+    case SCREEN_LOADING:
+      strip_set("\xe8\xbf\x94\xe4\xba\x8b\xe5\xbe\x85\xe3\x81\xa1", "BACK", cancel);  // UTF-8: "返事待ち"
+      break;
+    case SCREEN_STT_FAIL:
+    case SCREEN_ASK_FAIL:
+      strip_set("\xe5\xa4\xb1\xe6\x95\x97", "SEL", "\xe9\x80\x81\xe3\x82\x8a\xe7\x9b\xb4\xe3\x81\x99");  // UTF-8: "失敗" / "送り直す"
+      break;
+    default:
+      break;
   }
-  if (s_current_screen == SCREEN_HEARD) text = "SEL:\xe9\x80\x81\xe3\x82\x8b BACK:\xe7\x9b\xb4\xe3\x81\x99";            // UTF-8: "SEL:送る BACK:直す"
-  if (s_current_screen == SCREEN_STT_FAIL) text = "SEL:\xe5\x86\x8d\xe9\x80\x81 BACK:\xe8\xa8\x80\xe3\x81\x84\xe7\x9b\xb4\xe3\x81\x99";  // UTF-8: "SEL:再送 BACK:言い直す"
-  if (s_current_screen == SCREEN_ASK_FAIL) text = "SEL:\xe9\x80\x81\xe3\x82\x8a\xe7\x9b\xb4\xe3\x81\x99";                 // UTF-8: "SEL:送り直す"
-  flow_strip_set(text, GColorLightGray, GColorBlack);
 }
 
+// 流れの下の帯。読み上げの状態、失敗などの文、動いているタイマー、操作の案内の順に優先する
 static void refresh_flow_strip(void) {
   if (screen_is_asking(s_current_screen)) refresh_ask_strip();
   if (s_current_screen != SCREEN_FLOW) return;
   const PcmPlayerStats *st = pcm_player_stats();
-  bool speaking = st->state != PcmPlayerIdle;
-  static char text[sizeof(s_flow_note)];
-  const Slot *slot = NULL;
-  if (st->state == PcmPlayerBuffering) {
-    if (strncmp(s_speak_note, "synth:", 6) == 0) {
-      snprintf(text, sizeof(text), "\xe5\x90\x88\xe6\x88\x90\xe4\xb8\xad %.20s", s_speak_note + 6);  // UTF-8: "合成中 %s"
-    } else if (strcmp(s_speak_note, "prep") == 0) {
-      strcpy(text, "\xe6\xba\x96\xe5\x82\x99\xe4\xb8\xad\xe2\x80\xa6");  // UTF-8: "準備中…"
-    } else {
-      strcpy(text, "\xe5\x90\x88\xe6\x88\x90\xe4\xb8\xad\xe2\x80\xa6");  // UTF-8: "合成中…"
+  char text[sizeof(s_strip.state)];
+  if (st->state != PcmPlayerIdle) {
+    const char *state = "\xe8\xaa\xad\xe3\x81\xbf\xe4\xb8\x8a\xe3\x81\x92\xe4\xb8\xad";  // UTF-8: "読み上げ中"
+    if (st->state == PcmPlayerBuffering) {
+      if (strncmp(s_speak_note, "synth:", 6) == 0) {
+        snprintf(text, sizeof(text), "\xe5\x90\x88\xe6\x88\x90\xe4\xb8\xad %.20s", s_speak_note + 6);  // UTF-8: "合成中 %s"
+        state = text;
+      } else {
+        state = strcmp(s_speak_note, "prep") == 0 ? "\xe6\xba\x96\xe5\x82\x99\xe4\xb8\xad" : "\xe5\x90\x88\xe6\x88\x90\xe4\xb8\xad";  // UTF-8: "準備中" / "合成中"
+      }
+    } else if (st->muted) {
+      state = "\xe6\x9c\xac\xe4\xbd\x93\xe3\x81\x8c\xe6\xb6\x88\xe9\x9f\xb3";  // UTF-8: "本体が消音"
     }
-  } else if (speaking) {
-    strcpy(text, st->muted ? "\xe6\xb6\x88\xe9\x9f\xb3\xe4\xb8\xad(\xe6\x9c\xac\xe4\xbd\x93\xe8\xa8\xad\xe5\xae\x9a)"   // UTF-8: "消音中(本体設定)"
-                           : "\xe8\xaa\xad\xe3\x81\xbf\xe4\xb8\x8a\xe3\x81\x92\xe4\xb8\xad");        // UTF-8: "読み上げ中"
-  } else if (s_flow_note[0]) {
-    strcpy(text, s_flow_note);
+    strip_set_live(state, "SEL", "\xe6\xad\xa2\xe3\x82\x81\xe3\x82\x8b");  // UTF-8: "止める"
+    return;
+  }
+
+  bool old = s_hist_view < s_hist_len;
+  // 番号のない、前の版のやり取りは続けられない
+  const char *act = old && hist_id(s_hist_view)->turn != 0 ? "\xe7\xb6\x9a\xe3\x81\x91\xe3\x82\x8b" : "\xe8\xa9\xb1\xe3\x81\x99";  // UTF-8: "続ける" / "話す"
+  const char *note = NULL;
+  if (s_flow_note[0]) {
+    note = s_flow_note;
   } else if (s_speak_result && st->failed_open) {
-    strcpy(text, "\xe3\x82\xb9\xe3\x83\x94\xe3\x83\xbc\xe3\x82\xab\xe3\x83\xbc\xe3\x82\x92\xe9\x96\x8b\xe3\x81\x91\xe3\x81\x9a");  // UTF-8: "スピーカーを開けず"
+    note = "\xe3\x82\xb9\xe3\x83\x94\xe3\x83\xbc\xe3\x82\xab\xe3\x83\xbc\xe3\x82\x92\xe9\x96\x8b\xe3\x81\x91\xe3\x81\x9a";  // UTF-8: "スピーカーを開けず"
   } else if (s_speak_result && strcmp(s_speak_note, "timeout") == 0) {
-    strcpy(text, "\xe8\xaa\xad\xe3\x81\xbf\xe4\xb8\x8a\xe3\x81\x92\xe3\x81\xae\xe5\xbf\x9c\xe7\xad\x94\xe3\x81\xaa\xe3\x81\x97");  // UTF-8: "読み上げの応答なし"
+    note = "\xe8\xaa\xad\xe3\x81\xbf\xe4\xb8\x8a\xe3\x81\x92\xe3\x81\xae\xe5\xbf\x9c\xe7\xad\x94\xe3\x81\xaa\xe3\x81\x97";  // UTF-8: "読み上げの応答なし"
   } else if (s_speak_result && s_speak_asked && strcmp(s_speak_note, "off") == 0) {
-    strcpy(text, "\xe8\xaa\xad\xe3\x81\xbf\xe4\xb8\x8a\xe3\x81\x92\xe3\x82\xaa\xe3\x83\x95(\xe8\xa8\xad\xe5\xae\x9a)");  // UTF-8: "読み上げオフ(設定)"
+    note = "\xe8\xaa\xad\xe3\x81\xbf\xe4\xb8\x8a\xe3\x81\x92\xe3\x82\xaa\xe3\x83\x95(\xe8\xa8\xad\xe5\xae\x9a)";  // UTF-8: "読み上げオフ(設定)"
   } else if (s_speak_result && strncmp(s_speak_note, "err:", 4) == 0) {
     snprintf(text, sizeof(text), "\xe8\xaa\xad\xe3\x82\x81\xe3\x81\x9a:%s", s_speak_note + 4);  // UTF-8: "読めず:%s"
-  } else if ((slot = flow_strip_slot())) {
+    note = text;
+  }
+  if (note) {
+    strip_set_note(note, "SEL", act);
+    return;
+  }
+
+  const Slot *slot = flow_strip_slot();
+  if (slot) {
     // 時間を先に書く。名前が長いときは、後ろが省略される
     char time_text[12];
     format_hms(time_text, sizeof(time_text), slot_display_seconds(slot));
     const char *name = slot->kind == SLOT_TIMER ? "\xe3\x82\xbf\xe3\x82\xa4\xe3\x83\x9e\xe3\x83\xbc" : "\xe8\xa8\x88\xe6\xb8\xac\xe4\xb8\xad";  // UTF-8: "タイマー" / "計測中"
     snprintf(text, sizeof(text), "%s %s", time_text, slot->label[0] ? slot->label : name);
-  } else if (s_hist_view < s_hist_len && hist_id(s_hist_view)->turn != 0) {
-    strcpy(text, "SEL:\xe7\xb6\x9a\xe3\x81\x91\xe3\x81\xa6\xe8\xa9\xb1\xe3\x81\x99");  // UTF-8: "SEL:続けて話す"
+    strip_set(text, "SEL", act);
+    s_strip.dot = true;
+  } else if (old) {
+    strip_set(s_flow_scroll < flow_scroll_max() ? "\xe4\xb8\x8b: \xe7\xb6\x9a\xe3\x81\x8d" : "\xe9\x95\xb7\xe6\x8a\xbc\xe3\x81\x97: \xe8\xaa\xad\xe3\x82\x80", "SEL", act);  // UTF-8: "下: 続き" / "長押し: 読む"
   } else {
-    strcpy(text, "SEL:\xe8\xa9\xb1\xe3\x81\x99");  // UTF-8: "SEL:話す"
+    strip_set("", "SEL", act);
   }
-  bool blue = speaking || slot;
-  flow_strip_set(text, blue ? GColorCobaltBlue : GColorLightGray, blue ? GColorWhite : GColorBlack);
 }
 
 // 読み上げ中（合成を待つ間も含む）はバックライトを点けたままにする。
@@ -3534,10 +3693,16 @@ static void window_load(Window *window) {
   s_icon_weather = gbitmap_create_with_resource(RESOURCE_ID_ICON_WEATHER);
 
   // ── Flow (会話の流れ) ─────────────────────────────────────────────────────
-  s_flow_layer = layer_create(GRect(0, 0, bounds.size.w, content_bot));
+  int strip_top = bounds.size.h - STRIP_H;
+  s_flow_layer = layer_create(GRect(0, 0, bounds.size.w, strip_top));
   layer_set_update_proc(s_flow_layer, flow_draw);
   layer_add_child(root, s_flow_layer);
-  s_flow_strip_layer = make_bottom_hint(root, bounds, "");
+  s_head_layer = layer_create(GRect(0, 0, bounds.size.w, HEAD_H));
+  layer_set_update_proc(s_head_layer, head_draw);
+  layer_add_child(root, s_head_layer);
+  s_strip_layer = layer_create(GRect(0, strip_top, bounds.size.w, STRIP_H));
+  layer_set_update_proc(s_strip_layer, strip_draw);
+  layer_add_child(root, s_strip_layer);
 
   // ── Home (機能の一覧) ─────────────────────────────────────────────────────
   s_home_title_layer = make_title_bar(root, bounds, "\xe6\xa9\x9f\xe8\x83\xbd");  // UTF-8: "機能"
@@ -3575,7 +3740,7 @@ static void window_load(Window *window) {
 
   // 聞き取りの確認中だけ出す残り時間のバー（下部ヒントのすぐ上）
   s_heard_bar_layer = layer_create(
-    GRect(0, content_bot - HEARD_BAR_HEIGHT, bounds.size.w, HEARD_BAR_HEIGHT));
+    GRect(0, strip_top - HEARD_BAR_HEIGHT, bounds.size.w, HEARD_BAR_HEIGHT));
   layer_set_update_proc(s_heard_bar_layer, heard_bar_draw);
   layer_add_child(root, s_heard_bar_layer);
 
@@ -3678,7 +3843,8 @@ static void window_unload(Window *window) {
   s_icon_weather = NULL;
 
   layer_destroy(s_flow_layer);
-  text_layer_destroy(s_flow_strip_layer);
+  layer_destroy(s_head_layer);
+  layer_destroy(s_strip_layer);
 
   text_layer_destroy(s_home_title_layer);
   menu_layer_destroy(s_home_menu_layer);
