@@ -151,6 +151,11 @@ function sourceLine(urls) {
   return hosts.length ? '\n' + SOURCE_MARK + hosts.join(', ') : '';
 }
 
+// 2 単位で 1 文字の字（絵文字など）が半分だけ残っていると、UTF-8 に直すときに例外になるので外す（ADR-067）
+function dropHalfChars(text) {
+  return text.replace(/[\ud800-\udbff][\udc00-\udfff]|[\ud800-\udfff]/g, function(m) { return m.length === 2 ? m : ''; });
+}
+
 function utf8Length(text) { return unescape(encodeURIComponent(text)).length; }
 
 // 回答は 500 文字（sendResponse）と 511 バイト（ウォッチ）で切られる。途中で切れたことが分かり、最後の
@@ -722,15 +727,15 @@ function runResponse(question, apiKey, extraItems, round, searchesLeft) {
           executeToolCalls(question, out.calls, apiKey, extraItems.concat(out.replay), round, searchesLeft - out.searches);
           return;
         }
-        var answer = stripLinks(out.text);
+        var answer = stripLinks(dropHalfChars(out.text));
         var parts = splitReading(answer);
         console.log('[WA] reply len=' + parts.text.length + ' reading len=' + parts.reading.length);
         if (!parts.text) {
           failQuestion(question, '答えが空でした');
           return;
         }
-        pendingQuestion = null;
         sendResponse(question, answer, out.phase, withSources(parts.text, out.urls), parts.reading);
+        pendingQuestion = null;  // 送ってから外す。途中で例外になったら、下の catch がウォッチに失敗を知らせる（ADR-067）
       } catch (err) {
         console.log('[WA] parse error: ' + err);
         failQuestion(question, '答えを読めませんでした');
