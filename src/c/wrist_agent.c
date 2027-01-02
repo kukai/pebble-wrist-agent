@@ -359,7 +359,7 @@ static bool        s_stt_own;     // 自前の音声認識を使う（PKJS の�
 static char        s_stt_err[96];
 
 // 質問の行き先（ADR-059）。タイマーの満了で画面が替わっても覚えておく
-typedef enum { AskNone, AskWaiting, AskFailed } AskState;
+typedef enum { AskNone, AskHeard, AskWaiting, AskFailed } AskState;  // AskHeard: 聞き取った文を、まだ見せていない
 static AskState    s_ask;
 static AppTimer   *s_ask_timer;     // 答えを待つ上限（ADR-067）
 static int32_t     s_ask_prev;      // どの番号の続きとして話しているか。0 なら新しい話（ADR-061）
@@ -392,6 +392,7 @@ static void speak_start(const char *text);
 static void refresh_flow_strip(void);
 static void refresh_setting_screen(void);
 static void send_query(void);
+static void heard_start(void);
 static void heard_cancel(void);
 static void start_listening(void);
 static void mic_stopped(MicStreamStopReason reason, void *ctx);
@@ -1905,7 +1906,10 @@ static void refresh_alarm_screen(void) {
 // 鳴る前に見ていた側（機能の一覧か、会話の流れ）に戻る。答えを待っていたら、その続きに戻る
 static void alarm_dismiss_click(ClickRecognizerRef r, void *ctx) {
   stop_alarm_vibration();
-  if (s_ask != AskNone) {
+  if (s_ask == AskHeard) {
+    s_ask = AskNone;
+    heard_start();
+  } else if (s_ask != AskNone) {
     show_screen(s_ask == AskWaiting ? SCREEN_LOADING : SCREEN_ASK_FAIL);
   } else if (s_alarm_from_home) {
     show_screen(SCREEN_HOME);
@@ -3471,9 +3475,17 @@ static void dictation_session_callback(DictationSession *session,
                                        DictationSessionStatus status,
                                        char *transcription,
                                        void *context) {
+  // 音声入力の画面の裏でタイマーが鳴っていたら、先に止めてもらう。画面を替えると、振動を止めるボタンがなくなる
+  bool alarm = s_current_screen == SCREEN_ALARM;
   if (status == DictationSessionStatusSuccess) {
     copy_utf8(s_query_buf, transcription, QUERY_BUF_SIZE);
-    heard_start();
+    if (alarm) {
+      s_ask = AskHeard;  // 止めたら、聞き取った文の確認へ進む
+    } else {
+      heard_start();
+    }
+  } else if (alarm) {
+    return;
   } else {
     to_flow(dictation_end_text(status));
   }
