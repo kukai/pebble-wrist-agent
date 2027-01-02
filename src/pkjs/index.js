@@ -628,7 +628,7 @@ function startStopwatchOnWatch(args, cb) {
 }
 
 // モデルが頼んだツールをすべて実行し、結果を添えて再問い合わせする
-function executeToolCalls(calls, apiKey, extraItems, round, searchesLeft) {
+function executeToolCalls(question, calls, apiKey, extraItems, round, searchesLeft) {
   var results = [];
   var pending = calls.length;
 
@@ -636,7 +636,7 @@ function executeToolCalls(calls, apiKey, extraItems, round, searchesLeft) {
     results[idx] = { type: 'function_call_output', call_id: calls[idx].call_id, output: content };
     pending--;
     if (pending === 0) {
-      runResponse(apiKey, extraItems.concat(results), round + 1, searchesLeft);
+      runResponse(question, apiKey, extraItems.concat(results), round + 1, searchesLeft);
     }
   }
 
@@ -696,9 +696,27 @@ function readOutput(output) {
   return result;
 }
 
+// 答えを待っている質問（conversationHistory の要素）。なければ null。
+// ウォッチで待つのをやめたり、次の質問が来たりしたら入れ替わるので、前の質問の続きはそこで止まる（ADR-059）
+var pendingQuestion = null;
+
+// 待っている質問をやめる。答えのない質問が会話に残ると、次の質問と一緒に答えようとする
+function dropQuestion() {
+  var idx = conversationHistory.indexOf(pendingQuestion);
+  if (idx > 0) conversationHistory.splice(idx, 1);
+  pendingQuestion = null;
+}
+
+function failQuestion(question, reason) {
+  if (question !== pendingQuestion) return;
+  dropQuestion();
+  sendStatus('error:' + reason);
+}
+
 // conversationHistory + 今回のツール往復（extraItems）を送る。
 // ツールの往復は履歴に残さない（トリムで呼び出しと結果のペアが壊れるのを防ぐ）。
-function runResponse(apiKey, extraItems, round, searchesLeft) {
+function runResponse(question, apiKey, extraItems, round, searchesLeft) {
+  if (question !== pendingQuestion) return;
   var request = {
     model: OPENAI_MODEL,
     reasoning: { effort: 'none' },  // 既定の medium は遅く、考えた分も上限に数えられる
@@ -723,12 +741,13 @@ function runResponse(apiKey, extraItems, round, searchesLeft) {
 
   req.onload = function() {
     console.log('[WA] onload status: ' + req.status);
+    if (question !== pendingQuestion) return;
     console.log('[WA] response len=' + req.responseText.length);
     if (req.status === 200) {
       try {
         var data = JSON.parse(req.responseText);
         if (data.status === 'failed') {  // HTTP は 200 でも、中で失敗していることがある
-          sendStatus('error:' + ((data.error && data.error.message) || 'failed').substring(0, 60));
+          failQuestion(question, ((data.error && data.error.message) || 'failed').substring(0, 60));
           return;
         }
         var out = readOutput(data.output);
@@ -736,25 +755,26 @@ function runResponse(apiKey, extraItems, round, searchesLeft) {
         if (out.calls.length > 0) {
           if (round >= MAX_TOOL_ROUNDS) {
             console.log('[WA] tool round limit exceeded');
-            sendStatus('error:tool_loop');
+            failQuestion(question, '答えがまとまりませんでした');
             return;
           }
-          executeToolCalls(out.calls, apiKey, extraItems.concat(out.replay), round, searchesLeft - out.searches);
+          executeToolCalls(question, out.calls, apiKey, extraItems.concat(out.replay), round, searchesLeft - out.searches);
           return;
         }
         var answer = stripLinks(out.text);
         var parts = splitReading(answer);
         console.log('[WA] reply len=' + parts.text.length + ' reading len=' + parts.reading.length);
         if (!parts.text) {
-          sendStatus('error:empty_reply');
+          failQuestion(question, '答えが空でした');
           return;
         }
         // 履歴には「よみ:」の行も残す（モデルが前の回答を見て読みの行を省くようにならないよう）
+        pendingQuestion = null;
         addToHistory('assistant', answer, out.phase);
         sendResponse(withSources(parts.text, out.urls), parts.reading);
       } catch (err) {
         console.log('[WA] parse error: ' + err);
-        sendStatus('error:parse_fail');
+        failQuestion(question, '答えを読めませんでした');
       }
     } else {
       // エラー内容の先頭をウォッチに表示
@@ -765,18 +785,18 @@ function runResponse(apiKey, extraItems, round, searchesLeft) {
           errMsg = errData.error.message.substring(0, 60);
         }
       } catch (e2) {}
-      sendStatus('error:' + errMsg);
+      failQuestion(question, errMsg);
     }
   };
 
   req.ontimeout = function() {
     console.log('[WA] timeout');
-    sendStatus('error:timeout');
+    failQuestion(question, '時間切れです');
   };
 
   req.onerror = function() {
     console.log('[WA] onerror');
-    sendStatus('error:network');
+    failQuestion(question, 'インターネットにつながりません');
   };
 
   req.send(body);
@@ -843,16 +863,18 @@ Pebble.addEventListener('audiostreamstop', function() { listener.streamStopped()
 function handleQuery(text) {
   console.log('[WA] handleQuery len=' + text.length);
 
+  dropQuestion();  // 前の質問の答えは、もう待っていない
   var apiKey = localStorage.getItem('openai_api_key');
   console.log('[WA] ls_key=' + (apiKey ? apiKey.substring(0, 7) + '...' : 'null'));
   if (!apiKey) {
-    sendStatus('error:no_api_key');
+    sendStatus('error:APIキーが未設定です');
     return;
   }
   console.log('[WA] using key prefix: ' + apiKey.substring(0, 7));
 
   addToHistory('user', text);
-  runResponse(apiKey, [], 0, MAX_WEB_SEARCHES);
+  pendingQuestion = conversationHistory[conversationHistory.length - 1];
+  runResponse(pendingQuestion, apiKey, [], 0, MAX_WEB_SEARCHES);
 }
 
 Pebble.addEventListener('ready', function() {
@@ -890,6 +912,7 @@ Pebble.addEventListener('appmessage', function(e) {
     stopSpeak();
   }
 
+  if (command === 'ask_cancel') dropQuestion();
   if (command === 'listen_cancel') listener.cancel();
   if (command === 'listen_end') listener.end();
   if (command === 'listen_retry') listener.retry();

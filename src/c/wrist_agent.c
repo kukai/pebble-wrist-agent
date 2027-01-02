@@ -196,11 +196,13 @@ static int     s_app_count;
 typedef enum {
   SCREEN_FLOW,      // 会話の流れ。入るときは show_screen() でなく to_flow() を使う
   SCREEN_HOME,
-  SCREEN_HEARD,     // 聞き取った文と残り時間のバー。スクロールできる文の画面（s_answer_*）を使う（ADR-047）
-  SCREEN_LISTEN,      // 自前の聞き取り中（ADR-051）。以下 3 つも同じ画面を使う
+  // ここから SCREEN_ASK_FAIL までは、話している途中の状態。流れのいちばん下に続きとして描く（ADR-059）
+  SCREEN_HEARD,       // 聞き取った文と残り時間のバー（ADR-047）
+  SCREEN_LISTEN,      // 自前の聞き取り中（ADR-051）
   SCREEN_TRANSCRIBE,  // 文字にしている
   SCREEN_STT_FAIL,    // 文字にできなかった
-  SCREEN_LOADING,
+  SCREEN_LOADING,     // 答えを待っている
+  SCREEN_ASK_FAIL,    // 答えをもらえなかった。質問は残し、送り直せる
   SCREEN_SLOT,
   SCREEN_TIMER_SET,
   SCREEN_TIMER_CONFIRM,
@@ -227,17 +229,13 @@ static MenuLayer   *s_home_menu_layer;
 static TextLayer   *s_home_status_layer;
 static uint8_t      s_home_selected;  // 最後に選んだ項目。その画面から戻ったときに選び直す
 
-// Loading
-static TextLayer   *s_loading_title_layer;
-static TextLayer   *s_loading_msg_layer;
-
-// スクロールできる文の画面（聞き取り・Lap 一覧など）
+// スクロールできる文の画面（Lap 一覧）
 static TextLayer   *s_answer_title_layer;
 static ScrollLayer *s_answer_scroll_layer;
 static TextLayer   *s_answer_text_layer;
 static TextLayer   *s_answer_hint_layer;
 
-// Heard (聞き取った文の確認。文字は Answer のレイヤー、残り時間だけ専用のバー)
+// Heard (聞き取った文の確認。文字は流れに描き、残り時間だけ専用のバー)
 static Layer       *s_heard_bar_layer;
 static Animation   *s_heard_anim;       // NULL = 待っていない
 static int          s_heard_left;       // 残り時間の割合 (0..ANIMATION_NORMALIZED_MAX)
@@ -295,7 +293,7 @@ static char      s_status_buf[64];
 static HistEntry s_hist[HIST_CAP];
 static int       s_hist_len  = 0;
 static int       s_hist_view = 0;  // 流れで見ている位置。s_hist_len なら、いちばん下の「話しかける」場所
-static char      s_answer_display[HIST_Q_SIZE + HIST_A_SIZE + 8];
+static char      s_answer_display[256];
 
 // 会話の流れ（ADR-058）
 static int16_t   s_flow_scroll;   // 見ている話が画面より長いとき、上から何 px 送ったか
@@ -318,6 +316,11 @@ static int64_t     s_listen_on_ms;    // 音声が流れ始めた時刻
 static bool        s_stt_own;     // 自前の音声認識を使う（PKJS の設定から届く）
 static char        s_stt_err[96];
 
+// 質問の行き先（ADR-059）。タイマーの満了で画面が替わっても覚えておく
+typedef enum { AskNone, AskWaiting, AskFailed } AskState;
+static AskState    s_ask;
+static char        s_ask_err[128];  // 答えをもらえなかった理由
+
 // 読み上げ（ADR-038）
 static uint8_t   s_volume = SPEAK_VOLUME;
 static uint8_t   s_speed = SPEAK_SPEED;     // 話す速さ（百分率）
@@ -337,6 +340,7 @@ static bool      s_speak_asked;       // 長押しで頼まれた読み上げか
 // ---------------------------------------------------------------------------
 static void show_screen(Screen screen);
 static void to_flow(const char *note);
+static void refresh_flow(void);
 static void update_tick(void);
 static void speak_stop(void);
 static void speak_start(const char *text);
@@ -344,13 +348,9 @@ static void refresh_flow_strip(void);
 static void refresh_setting_screen(void);
 static void send_query(void);
 static void heard_cancel(void);
-static void refresh_heard_screen(void);
 static void start_listening(void);
 static void mic_stopped(MicStreamStopReason reason, void *ctx);
 static void listen_cancel(void);
-static void refresh_listen_screen(void);
-static void refresh_transcribe_screen(void);
-static void refresh_stt_fail_screen(void);
 static bool send_command(const char *command);
 static void refresh_clear_screen(void);
 static void refresh_slot_screen(void);
@@ -493,19 +493,14 @@ static void stop_alarm_vibration(void) {
   }
 }
 
-// 機能の一覧か、そこから開く画面か。会話の側（流れ・聞き取り・考え中）なら false
-static bool screen_is_home_side(Screen screen) {
-  switch (screen) {
-    case SCREEN_FLOW:
-    case SCREEN_HEARD:
-    case SCREEN_LISTEN:
-    case SCREEN_TRANSCRIBE:
-    case SCREEN_STT_FAIL:
-    case SCREEN_LOADING:
-      return false;
-    default:
-      return true;
-  }
+// 話している途中の状態か（流れのいちばん下に、続きとして描く）
+static bool screen_is_asking(Screen screen) {
+  return screen >= SCREEN_HEARD && screen <= SCREEN_ASK_FAIL;
+}
+
+// 流れを描く画面か。そうでなければ、機能の一覧か、そこから開く画面（と ALARM）
+static bool screen_is_flow(Screen screen) {
+  return screen == SCREEN_FLOW || screen_is_asking(screen);
 }
 
 static void handle_timer_fired(int idx, bool vibrate) {
@@ -516,7 +511,7 @@ static void handle_timer_fired(int idx, bool vibrate) {
   refresh_home_menu();
   if (vibrate) {
     start_alarm_vibration();
-    if (s_current_screen != SCREEN_ALARM) s_alarm_from_home = screen_is_home_side(s_current_screen);
+    if (s_current_screen != SCREEN_ALARM) s_alarm_from_home = !screen_is_flow(s_current_screen);
     show_screen(SCREEN_ALARM);
   } else {
     snprintf(s_status_buf, sizeof(s_status_buf),
@@ -643,7 +638,7 @@ static void push_history(const char *q, const char *a) {
 }
 
 // ---------------------------------------------------------------------------
-// スクロールできる文の画面 (聞き取り・Lap 一覧など)
+// スクロールできる文の画面 (Lap 一覧)
 // ---------------------------------------------------------------------------
 // タイトル+スクロール本文+下部ヒントのレイヤーを使い回し、中身だけ差し替える。
 static void set_answer_style_content(const char *title, const char *body, const char *hint) {
@@ -690,22 +685,88 @@ static int16_t flow_view_h(void) {
   return flow_bounds().size.h - FLOW_TOP;
 }
 
+static GSize flow_text_size(const char *text, const char *font, int16_t width) {
+  return graphics_text_layout_get_content_size(text, fonts_get_system_font(font), GRect(0, 0, width, 4000),
+                                               GTextOverflowModeWordWrap, GTextAlignmentLeft);
+}
+
+static int16_t flow_text_w(void) {
+  return flow_bounds().size.w - FLOW_MARGIN * 2;
+}
+
 static const FlowSize *flow_size(int i) {
   FlowSize *size = &s_flow_sizes[i];
   if (size->a_h == 0) {
-    size->q = graphics_text_layout_get_content_size(
-      s_hist[i].q, fonts_get_system_font(FONT_KEY_GOTHIC_18), GRect(0, 0, FLOW_BUBBLE_W, 2000),
-      GTextOverflowModeWordWrap, GTextAlignmentLeft);
-    size->a_h = graphics_text_layout_get_content_size(
-      s_hist[i].a, fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD),
-      GRect(0, 0, flow_bounds().size.w - FLOW_MARGIN * 2, 4000),
-      GTextOverflowModeWordWrap, GTextAlignmentLeft).h;
+    size->q = flow_text_size(s_hist[i].q, FONT_KEY_GOTHIC_18, FLOW_BUBBLE_W);
+    size->a_h = flow_text_size(s_hist[i].a, FONT_KEY_GOTHIC_24_BOLD, flow_text_w()).h;
     if (size->a_h <= 0) size->a_h = 1;
   }
   return size;
 }
 
+// 話している途中の 1 件（ADR-059）。「話しかける」場所の代わりに描く
+typedef struct {
+  const char *q;     // 吹き出しの字
+  const char *a;     // その下の字。なければ ""
+  const char *sub;   // さらに下の小さい字。なければ ""
+  bool        failed;
+  FlowSize    size;
+  int16_t     sub_h;
+} FlowAsk;
+static FlowAsk s_flow_ask;
+
+static void flow_ask_set(const char *q, const char *a, const char *sub, bool failed) {
+  s_flow_ask = (FlowAsk){
+    .q = q, .a = a, .sub = sub, .failed = failed,
+    .size = {
+      .q = flow_text_size(q, FONT_KEY_GOTHIC_18, FLOW_BUBBLE_W),
+      .a_h = a[0] ? flow_text_size(a, FONT_KEY_GOTHIC_24_BOLD, flow_text_w()).h : 0,
+    },
+    .sub_h = sub[0] ? flow_text_size(sub, FONT_KEY_GOTHIC_18, flow_text_w()).h + 4 : 0,  // 4 = 上の字との間
+  };
+}
+
+// 今の状態を、流れに描く形にする
+static void flow_ask_refresh(void) {
+  switch (s_current_screen) {
+    case SCREEN_LISTEN:
+      // 聞き取り中は、画面の下にシステムの「Listening」が出て帯を隠すので、操作は帯の上に書く
+      if (s_listen == ListenOn) {
+        flow_ask_set("...", "\xe8\xa9\xb1\xe3\x81\x97\xe3\x81\xa6\xe3\x81\x8f\xe3\x81\xa0\xe3\x81\x95\xe3\x81\x84", "SEL:\xe7\xb5\x82\xe3\x82\x8f\xe3\x82\x8b  BACK:\xe3\x82\x84\xe3\x82\x81\xe3\x82\x8b", false);
+        // UTF-8: "話してください" / "SEL:終わる  BACK:やめる"
+      } else {
+        flow_ask_set("...", "\xe6\xba\x96\xe5\x82\x99\xe4\xb8\xad...", "", false);  // UTF-8: "準備中..."
+      }
+      break;
+    case SCREEN_TRANSCRIBE:
+      flow_ask_set("...", "\xe6\x96\x87\xe5\xad\x97\xe3\x81\xab\xe3\x81\x97\xe3\x81\xa6\xe3\x81\x84\xe3\x81\xbe\xe3\x81\x99...", "", false);  // UTF-8: "文字にしています..."
+      break;
+    case SCREEN_STT_FAIL:
+      flow_ask_set("...", "\xe6\x96\x87\xe5\xad\x97\xe3\x81\xab\xe3\x81\xa7\xe3\x81\x8d\xe3\x81\x9a", s_stt_err, true);  // UTF-8: "文字にできず"
+      break;
+    case SCREEN_HEARD:
+      flow_ask_set(s_query_buf, "", "", false);
+      break;
+    case SCREEN_LOADING:
+      flow_ask_set(s_query_buf, "\xe8\x80\x83\xe3\x81\x88\xe4\xb8\xad...", "", false);  // UTF-8: "考え中..."
+      break;
+    case SCREEN_ASK_FAIL:
+      flow_ask_set(s_query_buf, s_ask_err, "", true);
+      break;
+    default:
+      break;
+  }
+}
+
+// 濃く描く位置。話している途中は、見ていた位置（s_hist_view）を変えずに、いちばん下を見せる
+static int flow_view(void) {
+  return screen_is_asking(s_current_screen) ? s_hist_len : s_hist_view;
+}
+
 static int16_t flow_height(int i) {
+  if (i >= s_hist_len && screen_is_asking(s_current_screen)) {
+    return s_flow_ask.size.q.h + FLOW_Q_EXTRA + s_flow_ask.size.a_h + s_flow_ask.sub_h + FLOW_A_EXTRA;
+  }
   if (i >= s_hist_len) return FLOW_NEW_H;
   const FlowSize *size = flow_size(i);
   return size->q.h + FLOW_Q_EXTRA + size->a_h + FLOW_A_EXTRA + FLOW_GAP;
@@ -719,19 +780,57 @@ static int16_t flow_scroll_max(void) {
 
 // 見ている話の上端の y
 static int16_t flow_anchor(void) {
+  int view = flow_view();
   int16_t view_h = flow_view_h();
   int16_t below = 0;
-  for (int i = s_hist_view; i <= s_hist_len && below < view_h; i++) below += flow_height(i);
-  if (below >= view_h) return FLOW_TOP - s_flow_scroll;
+  for (int i = view; i <= s_hist_len && below < view_h; i++) below += flow_height(i);
+  if (below >= view_h) return FLOW_TOP - (view == s_hist_view ? s_flow_scroll : 0);
   int16_t room = view_h - below;
   int16_t above = 0;
-  for (int i = s_hist_view - 1; i >= 0 && above < room; i--) above += flow_height(i);
+  for (int i = view - 1; i >= 0 && above < room; i--) above += flow_height(i);
   return FLOW_TOP + (above < room ? above : room);
+}
+
+static void flow_draw_bubble(GContext *ctx, const char *text, GSize size, int16_t y, bool current) {
+  int16_t w = size.w + FLOW_BUBBLE_PAD * 2;
+  GRect bubble = GRect(flow_bounds().size.w - w - FLOW_MARGIN, y, w, size.h + 8);
+  if (current) {
+    graphics_context_set_fill_color(ctx, GColorLightGray);
+    graphics_fill_rect(ctx, bubble, 8, GCornersAll);
+  } else {
+    graphics_context_set_stroke_color(ctx, GColorLightGray);
+    graphics_draw_round_rect(ctx, bubble, 8);
+  }
+  graphics_context_set_text_color(ctx, current ? GColorBlack : GColorDarkGray);
+  graphics_draw_text(ctx, text, fonts_get_system_font(FONT_KEY_GOTHIC_18),
+                     GRect(bubble.origin.x + FLOW_BUBBLE_PAD, y, FLOW_BUBBLE_W, size.h + 8),  // 測ったときと同じ幅
+                     GTextOverflowModeWordWrap, GTextAlignmentLeft, NULL);
+}
+
+static void flow_draw_ask(GContext *ctx, int16_t y) {
+  const FlowAsk *ask = &s_flow_ask;
+  flow_draw_bubble(ctx, ask->q, ask->size.q, y, true);
+  y += ask->size.q.h + FLOW_Q_EXTRA;
+  graphics_context_set_text_color(ctx, ask->failed ? GColorDarkCandyAppleRed : GColorDarkGray);
+  if (ask->a[0]) {
+    graphics_draw_text(ctx, ask->a, fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD),
+                       GRect(FLOW_MARGIN, y, flow_text_w(), ask->size.a_h + 8),
+                       GTextOverflowModeWordWrap, GTextAlignmentLeft, NULL);
+  }
+  if (ask->sub[0]) {
+    graphics_draw_text(ctx, ask->sub, fonts_get_system_font(FONT_KEY_GOTHIC_18),
+                       GRect(FLOW_MARGIN, y + ask->size.a_h + 4, flow_text_w(), ask->sub_h + 8),
+                       GTextOverflowModeWordWrap, GTextAlignmentLeft, NULL);
+  }
 }
 
 static void flow_draw_entry(GContext *ctx, int i, int16_t y) {
   GRect b = flow_bounds();
-  bool current = i == s_hist_view;  // 見ている話だけ濃く描く
+  bool current = i == flow_view();  // 見ている話だけ濃く描く
+  if (i >= s_hist_len && screen_is_asking(s_current_screen)) {
+    flow_draw_ask(ctx, y);
+    return;
+  }
   if (i >= s_hist_len) {
     graphics_context_set_text_color(ctx, current ? GColorBlack : GColorLightGray);
     graphics_draw_text(ctx, "\xe8\xa9\xb1\xe3\x81\x97\xe3\x81\x8b\xe3\x81\x91\xe3\x82\x8b",  // UTF-8: "話しかける"
@@ -750,19 +849,7 @@ static void flow_draw_entry(GContext *ctx, int i, int16_t y) {
   }
 
   const FlowSize *size = flow_size(i);
-  int16_t bubble_w = size->q.w + FLOW_BUBBLE_PAD * 2;
-  GRect bubble = GRect(b.size.w - bubble_w - FLOW_MARGIN, y, bubble_w, size->q.h + 8);
-  if (current) {
-    graphics_context_set_fill_color(ctx, GColorLightGray);
-    graphics_fill_rect(ctx, bubble, 8, GCornersAll);
-  } else {
-    graphics_context_set_stroke_color(ctx, GColorLightGray);
-    graphics_draw_round_rect(ctx, bubble, 8);
-  }
-  graphics_context_set_text_color(ctx, current ? GColorBlack : GColorDarkGray);
-  graphics_draw_text(ctx, s_hist[i].q, fonts_get_system_font(FONT_KEY_GOTHIC_18),
-                     GRect(bubble.origin.x + FLOW_BUBBLE_PAD, y, FLOW_BUBBLE_W, size->q.h + 8),  // 測ったときと同じ幅
-                     GTextOverflowModeWordWrap, GTextAlignmentLeft, NULL);
+  flow_draw_bubble(ctx, s_hist[i].q, size->q, y, current);
 
   int16_t a_y = y + size->q.h + FLOW_Q_EXTRA;
   int16_t line_y = a_y + size->a_h + FLOW_A_EXTRA;
@@ -780,12 +867,12 @@ static void flow_draw(Layer *layer, GContext *ctx) {
   GRect b = flow_bounds();
   int16_t anchor = flow_anchor();
   int16_t y = anchor;
-  for (int i = s_hist_view; i <= s_hist_len && y < b.size.h; i++) {
+  for (int i = flow_view(); i <= s_hist_len && y < b.size.h; i++) {
     flow_draw_entry(ctx, i, y);
     y += flow_height(i);
   }
   y = anchor;
-  for (int i = s_hist_view - 1; i >= 0 && y > FLOW_TOP; i--) {
+  for (int i = flow_view() - 1; i >= 0 && y > FLOW_TOP; i--) {
     y -= flow_height(i);
     flow_draw_entry(ctx, i, y);
   }
@@ -802,12 +889,14 @@ static void flow_draw(Layer *layer, GContext *ctx) {
 }
 
 static void refresh_flow(void) {
+  flow_ask_refresh();
   layer_mark_dirty(s_flow_layer);
   refresh_flow_strip();
 }
 
 // 流れに戻る。見ていた位置は変えない。note は下の帯に出す文で、ボタンを押すと消える
 static void to_flow(const char *note) {
+  s_ask = AskNone;
   copy_utf8(s_flow_note, note, sizeof(s_flow_note));
   s_speak_result = false;
   show_screen(SCREEN_FLOW);
@@ -1215,7 +1304,7 @@ static void slot_click_config(void *ctx) {
 static void refresh_laps_screen(void) {
   if (s_open_slot < 0 || s_slots[s_open_slot].kind != SLOT_STOPWATCH) return;
   Slot *s = &s_slots[s_open_slot];
-  char body[512];
+  char body[sizeof(s_answer_display)];
   size_t len = 0;
   body[0] = '\0';
   if (s->lap_count == 0) {
@@ -1230,33 +1319,6 @@ static void refresh_laps_screen(void) {
     }
   }
   set_answer_style_content("Lap", body, "BACK: \xe6\x88\xbb\xe3\x82\x8b");  // UTF-8: "BACK: 戻る"
-}
-
-static void refresh_heard_screen(void) {
-  set_answer_style_content("\xe8\x81\x9e\xe3\x81\x8d\xe5\x8f\x96\xe3\x82\x8a", s_query_buf,
-                           "SEL:\xe9\x80\x81\xe3\x82\x8b BACK:\xe8\xa8\x80\xe3\x81\x84\xe7\x9b\xb4\xe3\x81\x99");
-  // UTF-8: "聞き取り" / "SEL:送る BACK:言い直す"
-}
-
-// 聞き取り中は画面の下にシステムの「Listening」が出て下部の帯を隠すので、操作は本文に書く
-static void refresh_listen_screen(void) {
-  set_answer_style_content("\xe8\x81\x9e\xe3\x81\x8d\xe5\x8f\x96\xe3\x82\x8a", s_listen == ListenOn
-      ? "\xe8\xa9\xb1\xe3\x81\x97\xe3\x81\xa6\xe3\x81\x8f\xe3\x81\xa0\xe3\x81\x95\xe3\x81\x84\n\nSEL:\xe7\xb5\x82\xe3\x82\x8f\xe3\x82\x8b\nBACK:\xe3\x82\x84\xe3\x82\x81\xe3\x82\x8b"
-      : "\xe6\xba\x96\xe5\x82\x99\xe4\xb8\xad...", "");
-  // UTF-8: "聞き取り" / "話してください\n\nSEL:終わる\nBACK:やめる" / "準備中..."
-}
-
-static void refresh_transcribe_screen(void) {
-  set_answer_style_content("\xe8\x81\x9e\xe3\x81\x8d\xe5\x8f\x96\xe3\x82\x8a",
-      "\xe6\x96\x87\xe5\xad\x97\xe3\x81\xab\xe3\x81\x97\xe3\x81\xa6\xe3\x81\x84\xe3\x81\xbe\xe3\x81\x99...",
-      "BACK:\xe3\x82\x84\xe3\x82\x81\xe3\x82\x8b");
-  // UTF-8: "聞き取り" / "文字にしています..." / "BACK:やめる"
-}
-
-static void refresh_stt_fail_screen(void) {
-  set_answer_style_content("\xe8\x81\x9e\xe3\x81\x8d\xe5\x8f\x96\xe3\x82\x8a", s_stt_err,
-      "SEL:\xe5\x86\x8d\xe9\x80\x81 BACK:\xe8\xa8\x80\xe3\x81\x84\xe7\x9b\xb4\xe3\x81\x99");
-  // UTF-8: "聞き取り" / "SEL:再送 BACK:言い直す"
 }
 
 // ---------------------------------------------------------------------------
@@ -1401,10 +1463,12 @@ static void refresh_alarm_screen(void) {
                       // "タイマー終了"
 }
 
-// 鳴る前に見ていた側（機能の一覧か、会話の流れ）に戻る
+// 鳴る前に見ていた側（機能の一覧か、会話の流れ）に戻る。答えを待っていたら、その続きに戻る
 static void alarm_dismiss_click(ClickRecognizerRef r, void *ctx) {
   stop_alarm_vibration();
-  if (s_alarm_from_home) {
+  if (s_ask != AskNone) {
+    show_screen(s_ask == AskWaiting ? SCREEN_LOADING : SCREEN_ASK_FAIL);
+  } else if (s_alarm_from_home) {
     show_screen(SCREEN_HOME);
   } else {
     to_flow("");
@@ -1635,7 +1699,7 @@ static void tick_handler(struct tm *tick_time, TimeUnits units_changed) {
     layer_mark_dirty(menu_layer_get_layer(s_home_menu_layer));
   } else if (s_current_screen == SCREEN_SLOT) {
     refresh_slot_screen();
-  } else if (s_current_screen == SCREEN_FLOW && (units_changed & MINUTE_UNIT)) {
+  } else if (screen_is_flow(s_current_screen) && (units_changed & MINUTE_UNIT)) {
     layer_mark_dirty(s_flow_layer);  // 右上の時刻
   }
 }
@@ -1644,7 +1708,7 @@ static void tick_handler(struct tm *tick_time, TimeUnits units_changed) {
 static void update_tick(void) {
   if (s_current_screen == SCREEN_HOME || s_current_screen == SCREEN_SLOT) {
     tick_timer_service_subscribe(SECOND_UNIT, tick_handler);
-  } else if (s_current_screen == SCREEN_FLOW) {
+  } else if (screen_is_flow(s_current_screen)) {
     tick_timer_service_subscribe(slot_kind_running(SLOT_TIMER) ? SECOND_UNIT : MINUTE_UNIT, tick_handler);
   } else {
     tick_timer_service_unsubscribe();
@@ -1660,8 +1724,6 @@ static void hide_all_screens(void) {
   layer_set_hidden(text_layer_get_layer(s_home_title_layer), true);
   layer_remove_from_parent(menu_layer_get_layer(s_home_menu_layer));
   layer_set_hidden(text_layer_get_layer(s_home_status_layer), true);
-  layer_set_hidden(text_layer_get_layer(s_loading_title_layer), true);
-  layer_set_hidden(text_layer_get_layer(s_loading_msg_layer), true);
   layer_set_hidden(text_layer_get_layer(s_answer_title_layer), true);
   layer_set_hidden(scroll_layer_get_layer(s_answer_scroll_layer), true);
   layer_set_hidden(text_layer_get_layer(s_answer_hint_layer), true);
@@ -1682,7 +1744,7 @@ static void hide_all_screens(void) {
 }
 
 // ---------------------------------------------------------------------------
-// Click handlers (スクロールできる文の画面・LOADING)
+// Click handlers (スクロールできる文の画面)
 // ---------------------------------------------------------------------------
 static void answer_up_click(ClickRecognizerRef r, void *ctx) {
   GPoint offset = scroll_layer_get_content_offset(s_answer_scroll_layer);
@@ -1827,6 +1889,8 @@ static void handle_cleared(void) {
     show_screen(SCREEN_SETTINGS);
   } else if (s_current_screen == SCREEN_FLOW) {
     to_flow("");
+  } else if (screen_is_asking(s_current_screen)) {
+    refresh_flow();
   }
 }
 
@@ -1945,13 +2009,37 @@ static void laps_click_config(void *ctx) {
   window_single_click_subscribe(BUTTON_ID_DOWN, answer_down_click);
 }
 
-// LOADING 中は「操作無効」の仕様どおり BACK も含めて何も起きないようにする。
-// 何もサブスクライブしないと BACK はデフォルトの「ウィンドウを閉じる」動作にフォール
-// バックしてしまい、リクエスト中にアプリが終了できてしまうため明示的に無効化する。
-static void noop_click(ClickRecognizerRef r, void *ctx) {}
+// ---------------------------------------------------------------------------
+// SCREEN_LOADING / SCREEN_ASK_FAIL (答えを待つ・もらえなかった。ADR-059)
+// ---------------------------------------------------------------------------
+// 待つのをやめる。スマホにも知らせ、この質問を会話に残させない。届かなくても、次の質問で捨てられる
+static void loading_back_click(ClickRecognizerRef r, void *ctx) {
+  send_command("ask_cancel");
+  to_flow("");
+}
 
 static void loading_click_config(void *ctx) {
-  window_single_click_subscribe(BUTTON_ID_BACK, noop_click);
+  window_single_click_subscribe(BUTTON_ID_BACK, loading_back_click);
+}
+
+// 質問は残すので、SELECT で送り直せる
+static void ask_fail(const char *reason) {
+  copy_utf8(s_ask_err, reason, sizeof(s_ask_err));
+  s_ask = AskFailed;
+  if (s_current_screen != SCREEN_ALARM) show_screen(SCREEN_ASK_FAIL);
+}
+
+static void ask_fail_select_click(ClickRecognizerRef r, void *ctx) {
+  send_query();
+}
+
+static void ask_fail_back_click(ClickRecognizerRef r, void *ctx) {
+  to_flow("");
+}
+
+static void ask_fail_click_config(void *ctx) {
+  window_single_click_subscribe(BUTTON_ID_SELECT, ask_fail_select_click);
+  window_single_click_subscribe(BUTTON_ID_BACK, ask_fail_back_click);
 }
 
 // ---------------------------------------------------------------------------
@@ -2073,9 +2161,7 @@ static void listen_to_flow(const char *note) {
 
 static void stt_fail(const char *reason) {
   listen_reset();
-  snprintf(s_stt_err, sizeof(s_stt_err),
-           "\xe6\x96\x87\xe5\xad\x97\xe3\x81\xab\xe3\x81\xa7\xe3\x81\x8d\xe3\x81\x9a\n\n%s", reason);
-  // UTF-8: "文字にできず\n\n%s"
+  copy_utf8(s_stt_err, reason, sizeof(s_stt_err));
   show_screen(SCREEN_STT_FAIL);
 }
 
@@ -2110,7 +2196,7 @@ static void mic_started(void *ctx) {
   if (s_listen != ListenStarting) return;
   s_listen = ListenOn;
   s_listen_on_ms = now_ms();
-  refresh_listen_screen();
+  refresh_flow();
   light_enable_interaction();
 }
 
@@ -2317,12 +2403,14 @@ static void show_screen(Screen screen) {
   hide_all_screens();
 
   update_tick();
+  if (screen_is_flow(screen)) {
+    refresh_flow();
+    layer_set_hidden(s_flow_layer, false);
+    layer_set_hidden(text_layer_get_layer(s_flow_strip_layer), false);
+  }
 
   switch (screen) {
     case SCREEN_FLOW:
-      refresh_flow();
-      layer_set_hidden(s_flow_layer, false);
-      layer_set_hidden(text_layer_get_layer(s_flow_strip_layer), false);
       window_set_click_config_provider(s_window, flow_click_config);
       break;
 
@@ -2337,41 +2425,25 @@ static void show_screen(Screen screen) {
       break;
 
     case SCREEN_HEARD:
-      refresh_heard_screen();
-      layer_set_hidden(text_layer_get_layer(s_answer_title_layer), false);
-      layer_set_hidden(scroll_layer_get_layer(s_answer_scroll_layer), false);
-      layer_set_hidden(text_layer_get_layer(s_answer_hint_layer), false);
       layer_set_hidden(s_heard_bar_layer, false);
       window_set_click_config_provider(s_window, heard_click_config);
       break;
 
     case SCREEN_LISTEN:
-      refresh_listen_screen();
-      layer_set_hidden(text_layer_get_layer(s_answer_title_layer), false);
-      layer_set_hidden(scroll_layer_get_layer(s_answer_scroll_layer), false);
-      window_set_click_config_provider(s_window, listen_click_config);
-      break;
-
     case SCREEN_TRANSCRIBE:
-      refresh_transcribe_screen();
-      layer_set_hidden(text_layer_get_layer(s_answer_title_layer), false);
-      layer_set_hidden(scroll_layer_get_layer(s_answer_scroll_layer), false);
-      layer_set_hidden(text_layer_get_layer(s_answer_hint_layer), false);
       window_set_click_config_provider(s_window, listen_click_config);
       break;
 
     case SCREEN_STT_FAIL:
-      refresh_stt_fail_screen();
-      layer_set_hidden(text_layer_get_layer(s_answer_title_layer), false);
-      layer_set_hidden(scroll_layer_get_layer(s_answer_scroll_layer), false);
-      layer_set_hidden(text_layer_get_layer(s_answer_hint_layer), false);
       window_set_click_config_provider(s_window, stt_fail_click_config);
       break;
 
     case SCREEN_LOADING:
-      layer_set_hidden(text_layer_get_layer(s_loading_title_layer), false);
-      layer_set_hidden(text_layer_get_layer(s_loading_msg_layer), false);
       window_set_click_config_provider(s_window, loading_click_config);
+      break;
+
+    case SCREEN_ASK_FAIL:
+      window_set_click_config_provider(s_window, ask_fail_click_config);
       break;
 
     case SCREEN_SLOT:
@@ -2455,13 +2527,16 @@ static void show_screen(Screen screen) {
 static void send_query(void) {
   DictionaryIterator *out;
   AppMessageResult result = app_message_outbox_begin(&out);
+  if (result == APP_MSG_OK) {
+    dict_write_cstring(out, KEY_QUERY, s_query_buf);
+    result = app_message_outbox_send();
+  }
   if (result != APP_MSG_OK) {
-    snprintf(s_status_buf, sizeof(s_status_buf), "send err %d", (int)result);
-    to_flow(s_status_buf);
+    APP_LOG(APP_LOG_LEVEL_WARNING, "send query: %d", (int)result);
+    ask_fail("\xe9\x80\x81\xe3\x82\x8c\xe3\x81\xbe\xe3\x81\x9b\xe3\x82\x93\xe3\x81\xa7\xe3\x81\x97\xe3\x81\x9f");  // UTF-8: "送れませんでした"
     return;
   }
-  dict_write_cstring(out, KEY_QUERY, s_query_buf);
-  app_message_outbox_send();
+  s_ask = AskWaiting;
   show_screen(SCREEN_LOADING);
 }
 
@@ -2670,7 +2745,27 @@ static void speak_send(const char *text) {
 }
 
 // 流れの下の帯。読み上げの状態、失敗などの文、操作の案内の順に優先する
+static void flow_strip_set(const char *text, GColor background, GColor color) {
+  text_layer_set_background_color(s_flow_strip_layer, background);
+  text_layer_set_text_color(s_flow_strip_layer, color);
+  text_layer_set_text(s_flow_strip_layer, text);
+}
+
+// 話している途中の帯（ADR-059）
+static void refresh_ask_strip(void) {
+  const char *text = "BACK:\xe3\x82\x84\xe3\x82\x81\xe3\x82\x8b";  // UTF-8: "BACK:やめる"
+  if (s_current_screen == SCREEN_LISTEN && s_listen == ListenOn) {
+    flow_strip_set("\xe8\x81\x9e\xe3\x81\x84\xe3\x81\xa6\xe3\x81\x84\xe3\x81\xbe\xe3\x81\x99", GColorDarkCandyAppleRed, GColorWhite);  // UTF-8: "聞いています"
+    return;
+  }
+  if (s_current_screen == SCREEN_HEARD) text = "SEL:\xe9\x80\x81\xe3\x82\x8b BACK:\xe7\x9b\xb4\xe3\x81\x99";            // UTF-8: "SEL:送る BACK:直す"
+  if (s_current_screen == SCREEN_STT_FAIL) text = "SEL:\xe5\x86\x8d\xe9\x80\x81 BACK:\xe8\xa8\x80\xe3\x81\x84\xe7\x9b\xb4\xe3\x81\x99";  // UTF-8: "SEL:再送 BACK:言い直す"
+  if (s_current_screen == SCREEN_ASK_FAIL) text = "SEL:\xe9\x80\x81\xe3\x82\x8a\xe7\x9b\xb4\xe3\x81\x99";                 // UTF-8: "SEL:送り直す"
+  flow_strip_set(text, GColorLightGray, GColorBlack);
+}
+
 static void refresh_flow_strip(void) {
+  if (screen_is_asking(s_current_screen)) refresh_ask_strip();
   if (s_current_screen != SCREEN_FLOW) return;
   const PcmPlayerStats *st = pcm_player_stats();
   bool speaking = st->state != PcmPlayerIdle;
@@ -2699,9 +2794,7 @@ static void refresh_flow_strip(void) {
   } else {
     strcpy(text, "SEL:\xe8\xa9\xb1\xe3\x81\x99");  // UTF-8: "SEL:話す"
   }
-  text_layer_set_background_color(s_flow_strip_layer, speaking ? GColorCobaltBlue : GColorLightGray);
-  text_layer_set_text_color(s_flow_strip_layer, speaking ? GColorWhite : GColorBlack);
-  text_layer_set_text(s_flow_strip_layer, text);
+  flow_strip_set(text, speaking ? GColorCobaltBlue : GColorLightGray, speaking ? GColorWhite : GColorBlack);
 }
 
 // 読み上げ中（合成を待つ間も含む）はバックライトを点けたままにする。
@@ -2780,21 +2873,30 @@ static void inbox_received_handler(DictionaryIterator *iter, void *ctx) {
     if (tool_tuple) tool_result_send(tool_tuple->value->int32, slot);
   }
 
-  if (resp_tuple) {
+  if (resp_tuple && s_ask == AskWaiting) {  // 待つのをやめたあとに届いた答えは捨てる
     push_history(s_query_buf, resp_tuple->value->cstring);  // 見る位置も、この話に移る
-    vibes_short_pulse();
-    to_flow("");
-    s_speak_asked = false;
-    speak_start(s_hist[s_hist_view].a);
+    if (s_current_screen == SCREEN_ALARM) {  // 止めたら、この答えに戻る
+      s_ask = AskNone;
+      s_alarm_from_home = false;
+    } else {
+      vibes_short_pulse();
+      to_flow("");
+      s_speak_asked = false;
+      speak_start(s_hist[s_hist_view].a);
+    }
   }
 
   if (status_tuple) {
     const char *status = status_tuple->value->cstring;
     if (strncmp(status, "error:", 6) == 0) {
-      to_flow(status + 6);
+      if (s_ask == AskWaiting) {
+        ask_fail(status + 6);
+      } else if (s_current_screen == SCREEN_FLOW) {  // 設定の保存の失敗など
+        to_flow(status + 6);
+      }
     } else if (strcmp(status, "reset_ok") == 0) {
       handle_cleared();
-    } else if (strcmp(status, "key_saved") == 0) {
+    } else if (strcmp(status, "key_saved") == 0 && s_current_screen == SCREEN_FLOW) {
       to_flow("API\xe3\x82\xad\xe3\x83\xbc\xe4\xbf\x9d\xe5\xad\x98\xe5\xae\x8c\xe4\xba\x86!");  // UTF-8: "APIキー保存完了!"
     }
   }
@@ -2820,8 +2922,10 @@ static void outbox_failed_handler(DictionaryIterator *iter, AppMessageResult rea
     return;
   }
 
-  snprintf(s_status_buf, sizeof(s_status_buf), "outbox err %d", (int)reason);
-  to_flow(s_status_buf);
+  APP_LOG(APP_LOG_LEVEL_WARNING, "outbox failed: %d", (int)reason);
+  if (dict_find(iter, KEY_QUERY) && s_ask == AskWaiting) {
+    ask_fail("\xe3\x81\xa4\xe3\x81\xaa\xe3\x81\x8c\xe3\x82\x89\xe3\x81\x9a、\xe9\x80\x81\xe3\x82\x8c\xe3\x81\xbe\xe3\x81\x9b\xe3\x82\x93\xe3\x81\xa7\xe3\x81\x97\xe3\x81\x9f");  // UTF-8: "つながらず、送れませんでした"
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2915,16 +3019,6 @@ static void window_load(Window *window) {
   s_home_menu_ccp = window_get_click_config_provider(s_window);
 
   s_home_status_layer = make_bottom_hint(root, bounds, "");
-
-  // ── Loading ───────────────────────────────────────────────────────────────
-  s_loading_title_layer = make_title_bar(root, bounds, "WristAgent");
-
-  s_loading_msg_layer = text_layer_create(GRect(0, 80, bounds.size.w, 60));
-  text_layer_set_font(s_loading_msg_layer, fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD));
-  text_layer_set_text_alignment(s_loading_msg_layer, GTextAlignmentCenter);
-  text_layer_set_text(s_loading_msg_layer, "\xe8\x80\x83\xe3\x81\x88\xe4\xb8\xad...");
-  // UTF-8: "考え中..."
-  layer_add_child(root, text_layer_get_layer(s_loading_msg_layer));
 
   // ── スクロールできる文の画面 ─────────────────────────────────────────────
   s_answer_title_layer = make_title_bar(root, bounds, "");
@@ -3053,9 +3147,6 @@ static void window_unload(Window *window) {
   s_home_menu_layer = NULL;
   text_layer_destroy(s_home_status_layer);
   s_home_status_layer = NULL;
-
-  text_layer_destroy(s_loading_title_layer);
-  text_layer_destroy(s_loading_msg_layer);
 
   text_layer_destroy(s_answer_title_layer);
   text_layer_destroy(s_answer_text_layer);
