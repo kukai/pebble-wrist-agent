@@ -173,14 +173,14 @@ function sourceLine(urls) {
 
 function utf8Length(text) { return unescape(encodeURIComponent(text)).length; }
 
-// 回答は 500 文字（sendResponse）と 511 バイト（ウォッチ）で切られる。最後の出典の行が切れないよう、
-// 長い本文のほうを縮める
+// 回答は 500 文字（sendResponse）と 511 バイト（ウォッチ）で切られる。途中で切れたことが分かり、最後の
+// 出典の行も残るよう、長い本文のほうを「…」で縮める
 var ANSWER_MAX_CHARS = 500;
 var WATCH_TEXT_BYTES = 511;
 function fitsWatch(text) { return text.length <= ANSWER_MAX_CHARS && utf8Length(text) <= WATCH_TEXT_BYTES; }
 function withSources(text, urls) {
   var line = sourceLine(urls);
-  if (!line || fitsWatch(text + line)) return text + line;
+  if (fitsWatch(text + line)) return text + line;
   while (text.length && !fitsWatch(text + '…' + line)) {
     text = text.slice(0, -1).replace(/[\ud800-\udbff]$/, '');  // 2 単位の文字を半分だけ残すと、数えるときに例外になる
   }

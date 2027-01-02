@@ -124,6 +124,7 @@ typedef struct {
 } Slot;
 
 static Slot s_slots[SLOT_COUNT];
+static void trim_utf8_tail(char *buf);
 
 // ---------------------------------------------------------------------------
 // Home menu (単一セクション・固定行リスト)
@@ -377,6 +378,7 @@ static void slots_load(void) {
     s_slots[i].wakeup_id = -1;
     if (persist_exists(PERSIST_KEY_SLOT_BASE + i)) {
       persist_read_data(PERSIST_KEY_SLOT_BASE + i, &s_slots[i], sizeof(Slot));
+      trim_utf8_tail(s_slots[i].label);  // 前の版が末尾を壊して保存したラベル
     }
   }
 }
@@ -402,12 +404,23 @@ static void format_hms(char *buf, size_t len, int32_t secs) {
   }
 }
 
-// UTF-8 の継続バイトで切れないように末尾を整える
+// 末尾の文字が途中で切れていたら、その文字だけ落とす。途中で切れた文字が 1 つでもあると、
+// Pebble はその文字列を丸ごと描かない（回答の画面が白紙になる）
 static void trim_utf8_tail(char *buf) {
   size_t len = strlen(buf);
-  while (len > 0 && (buf[len - 1] & 0xC0) == 0x80) {
-    buf[--len] = '\0';
-  }
+  size_t start = len;  // 最後の文字の先頭バイト
+  while (start > 0 && ((uint8_t)buf[start - 1] & 0xC0) == 0x80) start--;
+  if (start == 0) return;
+  uint8_t lead = (uint8_t)buf[--start];
+  size_t need = lead < 0x80 ? 1 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
+  if (len - start < need) buf[start] = '\0';
+}
+
+// size に収まるところまで写す。文字の途中では切らない
+static void copy_utf8(char *dst, const char *src, size_t size) {
+  strncpy(dst, src, size - 1);
+  dst[size - 1] = '\0';
+  trim_utf8_tail(dst);
 }
 
 // ---------------------------------------------------------------------------
@@ -542,6 +555,7 @@ static void history_load(void) {
     if (persist_exists(PERSIST_KEY_HIST_Q_BASE + i)) {
       persist_read_data(PERSIST_KEY_HIST_Q_BASE + i, s_hist[i].q, sizeof(s_hist[i].q));
       s_hist[i].q[HIST_Q_SIZE - 1] = '\0';
+      trim_utf8_tail(s_hist[i].q);  // 前の版が途中で切って保存した履歴も読めるようにする
     }
     if (persist_exists(PERSIST_KEY_HIST_A0_BASE + i)) {
       persist_read_data(PERSIST_KEY_HIST_A0_BASE + i, s_hist[i].a, HIST_A_CHUNK);
@@ -551,6 +565,7 @@ static void history_load(void) {
                         HIST_A_SIZE - HIST_A_CHUNK);
     }
     s_hist[i].a[HIST_A_SIZE - 1] = '\0';
+    trim_utf8_tail(s_hist[i].a);
   }
   s_hist_view = s_hist_len > 0 ? s_hist_len - 1 : 0;
 }
@@ -566,10 +581,8 @@ static void push_history(const char *q, const char *a) {
     memmove(s_hist, s_hist + 1, sizeof(HistEntry) * (HIST_CAP - 1));
     s_hist_len--;
   }
-  strncpy(s_hist[s_hist_len].q, q, HIST_Q_SIZE - 1);
-  s_hist[s_hist_len].q[HIST_Q_SIZE - 1] = '\0';
-  strncpy(s_hist[s_hist_len].a, a, HIST_A_SIZE - 1);
-  s_hist[s_hist_len].a[HIST_A_SIZE - 1] = '\0';
+  copy_utf8(s_hist[s_hist_len].q, q, HIST_Q_SIZE);
+  copy_utf8(s_hist[s_hist_len].a, a, HIST_A_SIZE);
   s_hist_len++;
   s_hist_view = s_hist_len - 1;
   persist_history();
@@ -1843,8 +1856,7 @@ static void handle_listen_message(const char *msg) {
 static void handle_heard(const char *text) {
   if (s_listen == ListenOff || s_listen == ListenWaiting) return;
   listen_reset();
-  strncpy(s_query_buf, text, QUERY_BUF_SIZE - 1);
-  s_query_buf[QUERY_BUF_SIZE - 1] = '\0';
+  copy_utf8(s_query_buf, text, QUERY_BUF_SIZE);
   heard_start();
 }
 
@@ -2107,9 +2119,7 @@ static int handle_timer_set(int32_t seconds, const char *label, bool set_pending
   s->duration  = seconds < TIMER_MIN_SECONDS ? TIMER_MIN_SECONDS : seconds;
   s->wakeup_id = -1;
   if (label) {
-    strncpy(s->label, label, SLOT_LABEL_SIZE - 1);
-    s->label[SLOT_LABEL_SIZE - 1] = '\0';
-    trim_utf8_tail(s->label);
+    copy_utf8(s->label, label, SLOT_LABEL_SIZE);
   }
   if (schedule_timer_wakeup(idx, seconds)) {
     s->running = 1;
@@ -2148,9 +2158,7 @@ static int handle_stopwatch_start(const char *label, bool set_pending_home) {
   s->start_ts  = time(NULL);
   s->wakeup_id = -1;
   if (label) {
-    strncpy(s->label, label, SLOT_LABEL_SIZE - 1);
-    s->label[SLOT_LABEL_SIZE - 1] = '\0';
-    trim_utf8_tail(s->label);
+    copy_utf8(s->label, label, SLOT_LABEL_SIZE);
   }
   persist_slot(idx);
   if (set_pending_home) s_pending_home = true;
@@ -2364,8 +2372,7 @@ static void inbox_received_handler(DictionaryIterator *iter, void *ctx) {
   }
 
   if (resp_tuple) {
-    strncpy(s_response_buf, resp_tuple->value->cstring, RESPONSE_BUF_SIZE - 1);
-    s_response_buf[RESPONSE_BUF_SIZE - 1] = '\0';
+    copy_utf8(s_response_buf, resp_tuple->value->cstring, RESPONSE_BUF_SIZE);
     push_history(s_query_buf, s_response_buf);
     if (s_pending_home) {
       // タイマー/SW セット時も回答（「5分のタイマーをセットしました」など）を見せて読み上げる。
@@ -2434,8 +2441,7 @@ static void dictation_session_callback(DictationSession *session,
                                        char *transcription,
                                        void *context) {
   if (status == DictationSessionStatusSuccess) {
-    strncpy(s_query_buf, transcription, QUERY_BUF_SIZE - 1);
-    s_query_buf[QUERY_BUF_SIZE - 1] = '\0';
+    copy_utf8(s_query_buf, transcription, QUERY_BUF_SIZE);
     heard_start();
   } else {
     set_home_status("認識失敗。再試行を");
