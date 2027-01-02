@@ -78,7 +78,6 @@
 #define HIST_CAP    20
 #define HIST_CACHE  5   // 読み込んでおくやり取りの数。画面に同時に見えるのは 4 件まで
 #define TALK_MAX    5  // 続けるときにモデルへ渡る、さかのぼるやり取りの数（PKJS の turns.js と同じ）
-#define FLOW_RESUME_S 300  // 直前のやり取りからこの秒数以内に開いたら、その話から始める（ADR-058）
 #define HIST_Q_SIZE 128
 #define HIST_A_SIZE 512
 
@@ -102,7 +101,7 @@
 // ---------------------------------------------------------------------------
 // やり取りは 20 個の置き場所に 1 件ずつ書き、いっぱいになったら古いものから上書きする。
 // 1 キー 256 bytes までなので、1 件を見出し（番号・質問・カード）と答え 2 つに分ける。
-#define PERSIST_KEY_HIST_TIME    201  // 最後のやり取りの時刻（ADR-058）
+#define PERSIST_KEY_OLD_TIME     201  // 前の版が覚えた、最後のやり取りの時刻。もう使わない（ADR-065）
 #define PERSIST_KEY_HIST_INDEX   202  // HistIndex
 #define PERSIST_KEY_HIST_BASE    400  // +置き場所*4 に見出し、+1 に答えの前半、+2 に後半（長いときだけ）
 #define HIST_A_CHUNK 256
@@ -858,13 +857,9 @@ static void history_load(void) {
   }
   s_hist_len = s_hist_index.len;
   hist_migrate();
-  // 直前のやり取りからすぐなら、その話から始める。過ぎていれば「新しい話」の場所から（ADR-058）
-  s_hist_view = s_hist_len;
+  persist_delete(PERSIST_KEY_OLD_TIME);
+  s_hist_view = s_hist_len;  // いつも「新しい話」の場所から始める（ADR-065）
   s_flow_scroll = 0;
-  if (s_hist_len > 0 && persist_exists(PERSIST_KEY_HIST_TIME)) {
-    time_t ago = time(NULL) - (time_t)persist_read_int(PERSIST_KEY_HIST_TIME);
-    if (ago >= 0 && ago < FLOW_RESUME_S) s_hist_view = s_hist_len - 1;
-  }
 }
 
 static void clear_history(void) {
@@ -872,7 +867,6 @@ static void clear_history(void) {
     hist_delete(hist_slot(i));
   }
   persist_delete(PERSIST_KEY_HIST_INDEX);
-  persist_delete(PERSIST_KEY_HIST_TIME);
   hist_cache_clear();
   memset(&s_hist_index, 0, sizeof(s_hist_index));
   s_hist_len    = 0;
@@ -890,7 +884,6 @@ static void push_history(const char *q, const char *a, int32_t turn, int32_t pre
   hist_add(&entry, (TalkId){ turn, prev });
   s_hist_view   = s_hist_len - 1;
   s_flow_scroll = 0;
-  persist_write_int(PERSIST_KEY_HIST_TIME, (int32_t)time(NULL));
 }
 
 // ---------------------------------------------------------------------------
@@ -1057,6 +1050,13 @@ static int16_t flow_tie_h(int i) {
   return flow_prev(i) != 0 && !flow_continues(i) ? FLOW_TIE_H : 0;
 }
 
+// 見ている話の上に見せる、いちばん古い話。続いている話だけを見せ、ほかの話は UP で移るまで出さない（ADR-065）
+static int flow_first(void) {
+  int i = flow_view();
+  while (flow_continues(i)) i--;
+  return i;
+}
+
 static int hist_find(int32_t turn) {
   for (int i = s_hist_len - 1; turn != 0 && i >= 0; i--) {
     if (hist_id(i)->turn == turn) return i;
@@ -1099,7 +1099,7 @@ static int16_t flow_anchor(void) {
   if (below >= view_h) return FLOW_TOP - (view == s_hist_view ? s_flow_scroll : 0);
   int16_t room = view_h - below;
   int16_t above = 0;
-  for (int i = view - 1; i >= 0 && above < room; i--) above += flow_height(i);
+  for (int i = view - 1, first = flow_first(); i >= first && above < room; i--) above += flow_height(i);
   return FLOW_TOP + (above < room ? above : room);
 }
 
@@ -1242,10 +1242,11 @@ static void flow_draw_entry(GContext *ctx, int i, int16_t y) {
 // そのスロットのカードが画面に見えているか（下の枠が少し隠れるくらいなら、時間は読める）
 static bool flow_shows_slot(const Slot *slot) {
   int16_t bottom = flow_bounds().size.h;
-  int first = flow_view();
+  int first = flow_first();
+  int top = flow_view();
   int16_t y = flow_anchor();
-  while (first > 0 && y > FLOW_TOP) y -= flow_height(--first);
-  for (int i = first; i < s_hist_len && y < bottom; i++) {
+  while (top > first && y > FLOW_TOP) y -= flow_height(--top);
+  for (int i = top; i < s_hist_len && y < bottom; i++) {
     int16_t card_y = y + flow_tie_h(i) + flow_size(i)->q.h + FLOW_Q_EXTRA;
     for (int k = 0; k < CARD_MAX && hist(i)->cards[k].kind != SLOT_EMPTY; k++) {
       const Card *card = &hist(i)->cards[k];
@@ -1279,7 +1280,7 @@ static void flow_draw(Layer *layer, GContext *ctx) {
     y += flow_height(i);
   }
   y = anchor;
-  for (int i = flow_view() - 1; i >= 0 && y > FLOW_TOP; i--) {
+  for (int i = flow_view() - 1, first = flow_first(); i >= first && y > FLOW_TOP; i--) {
     y -= flow_height(i);
     flow_draw_entry(ctx, i, y);
   }
