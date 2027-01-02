@@ -30,6 +30,7 @@
 // 別のアプリを開く（ADR-053）
 #define KEY_APPS            20  // phone -> watch: ホームに出すアプリの一覧（handle_apps() 参照）。空なら行を出さない
 #define KEY_APP_STATUS      21  // phone -> watch: 開けなかったときに出す文
+#define KEY_TOOL_RESULT     22  // phone -> watch: 依頼の番号（タイマー/SW と一緒に届く）。watch -> phone: "<番号>:ok:<秒>" 等（ADR-057）
 
 #define SPEAK_FORMAT        SpeakerPcmFormat_16kHz_16bit  // 8bit の量子化の雑音を避ける（送る量は倍、ADR-044）
 #define SPEAK_VOLUME        50    // 音量の初期値（設定メニューで変更、ADR-038）
@@ -2268,21 +2269,23 @@ static void send_query(void) {
 // ---------------------------------------------------------------------------
 // 同時に保持できるタイマーは 1 件まで（ADR-022）。音声経由（LLM の
 // set_timer 関数呼び出し）でも同じ制限を適用するため、この関数自身でガードする。
-// 成功時は作成したスロット番号、失敗時は -1 を返す
+// 成功時は作成したスロット番号、失敗時は SET_FULL か SET_FAILED（どちらも負）を返す
+#define SET_FULL   -1  // すでに 1 件ある
+#define SET_FAILED -2  // Wakeup を予約できない
 static int handle_timer_set(int32_t seconds, const char *label, bool set_pending_home) {
   for (int i = 0; i < SLOT_COUNT; i++) {
     if (s_slots[i].kind == SLOT_TIMER) {
       set_home_status("\xe3\x82\xbf\xe3\x82\xa4\xe3\x83\x9e\xe3\x83\xbc\xe3\x81\xaf"
                       "1\xe3\x81\xa4\xe3\x81\xbe\xe3\x81\xa7");
       // UTF-8: "タイマーは1つまで"
-      return -1;
+      return SET_FULL;
     }
   }
   int idx = find_free_slot();
   if (idx < 0) {
     set_home_status("\xe3\x82\xbf\xe3\x82\xa4\xe3\x83\x9e\xe3\x83\xbc\xe6\x9e\xa0"
                     "\xe6\xba\x80\xe6\x9d\xaf");  // UTF-8: "タイマー枠満杯"
-    return -1;
+    return SET_FULL;
   }
   Slot *s = &s_slots[idx];
   memset(s, 0, sizeof(Slot));
@@ -2301,26 +2304,26 @@ static int handle_timer_set(int32_t seconds, const char *label, bool set_pending
   }
   clear_slot(idx);
   set_home_status("\xe4\xba\x88\xe7\xb4\x84\xe5\xa4\xb1\xe6\x95\x97");  // "予約失敗"
-  return -1;
+  return SET_FAILED;
 }
 
 // 同時に保持できる SW は 1 件まで（ADR-022）。音声経由（LLM の
 // start_stopwatch 関数呼び出し）でも同じ制限を適用するため、この関数自身でガードする。
-// 成功時は作成したスロット番号、失敗時は -1 を返す
+// 戻り値は handle_timer_set() と同じ
 static int handle_stopwatch_start(const char *label, bool set_pending_home) {
   for (int i = 0; i < SLOT_COUNT; i++) {
     if (s_slots[i].kind == SLOT_STOPWATCH) {
       set_home_status("\xe8\xa8\x88\xe6\xb8\xac\xe3\x81\xaf"
                       "1\xe3\x81\xa4\xe3\x81\xbe\xe3\x81\xa7");
       // UTF-8: "計測は1つまで"
-      return -1;
+      return SET_FULL;
     }
   }
   int idx = find_free_slot();
   if (idx < 0) {
     set_home_status("\xe3\x82\xbf\xe3\x82\xa4\xe3\x83\x9e\xe3\x83\xbc\xe6\x9e\xa0"
                     "\xe6\xba\x80\xe6\x9d\xaf");  // UTF-8: "タイマー枠満杯"
-    return -1;
+    return SET_FULL;
   }
   Slot *s = &s_slots[idx];
   memset(s, 0, sizeof(Slot));
@@ -2335,6 +2338,41 @@ static int handle_stopwatch_start(const char *label, bool set_pending_home) {
   if (set_pending_home) s_pending_home = true;
   refresh_home_menu();
   return idx;
+}
+
+// 声で頼まれたタイマー/SW をセットできたかを PKJS へ返す（ADR-057）。モデルは、これを見てから答える。
+// 送信口がふさがっていたら少し待ってやり直す。届かなければ、PKJS は 3 秒で待つのをやめる
+#define TOOL_RESULT_RETRY_MS  200
+#define TOOL_RESULT_QUEUE     4    // 1 つの質問でいくつも頼まれたとき。あふれた分は返さない
+static char      s_tool_results[TOOL_RESULT_QUEUE][24];
+static int       s_tool_result_count;
+static AppTimer *s_tool_result_timer;
+
+static void tool_results_flush(void *ctx) {
+  s_tool_result_timer = NULL;
+  if (s_tool_result_count == 0) return;
+  DictionaryIterator *out;
+  if (app_message_outbox_begin(&out) == APP_MSG_OK) {
+    dict_write_cstring(out, KEY_TOOL_RESULT, s_tool_results[0]);
+    if (app_message_outbox_send() == APP_MSG_OK) {
+      s_tool_result_count--;
+      memmove(s_tool_results, s_tool_results + 1, sizeof(s_tool_results[0]) * s_tool_result_count);
+    }
+  }
+  if (s_tool_result_count > 0) {
+    s_tool_result_timer = app_timer_register(TOOL_RESULT_RETRY_MS, tool_results_flush, NULL);
+  }
+}
+
+static void tool_result_send(int32_t id, int slot) {
+  if (s_tool_result_count == TOOL_RESULT_QUEUE) return;
+  char *buf = s_tool_results[s_tool_result_count++];
+  if (slot >= 0) {
+    snprintf(buf, sizeof(s_tool_results[0]), "%d:ok:%d", (int)id, (int)s_slots[slot].duration);
+  } else {
+    snprintf(buf, sizeof(s_tool_results[0]), "%d:%s", (int)id, slot == SET_FULL ? "full" : "fail");
+  }
+  if (!s_tool_result_timer) tool_results_flush(NULL);
 }
 
 // ---------------------------------------------------------------------------
@@ -2528,6 +2566,7 @@ static void inbox_received_handler(DictionaryIterator *iter, void *ctx) {
   Tuple *timer_tuple  = dict_find(iter, KEY_TIMER_SET);
   Tuple *label_tuple  = dict_find(iter, KEY_TIMER_LABEL);
   Tuple *sw_tuple     = dict_find(iter, KEY_STOPWATCH_START);
+  Tuple *tool_tuple   = dict_find(iter, KEY_TOOL_RESULT);
 
   const char *label = NULL;
   if (label_tuple && label_tuple->value->cstring[0] != '\0') {
@@ -2535,11 +2574,13 @@ static void inbox_received_handler(DictionaryIterator *iter, void *ctx) {
   }
 
   if (timer_tuple) {
-    handle_timer_set(timer_tuple->value->int32, label, true);
+    int slot = handle_timer_set(timer_tuple->value->int32, label, true);
+    if (tool_tuple) tool_result_send(tool_tuple->value->int32, slot);
   }
 
   if (sw_tuple) {
-    handle_stopwatch_start(label, true);
+    int slot = handle_stopwatch_start(label, true);
+    if (tool_tuple) tool_result_send(tool_tuple->value->int32, slot);
   }
 
   if (resp_tuple) {
@@ -2587,6 +2628,7 @@ static void outbox_failed_handler(DictionaryIterator *iter, AppMessageResult rea
     pcm_player_stop();
     return;
   }
+  if (dict_find(iter, KEY_TOOL_RESULT)) return;  // PKJS は待つのをやめ、確かめられなかったと答える
   Tuple *cmd = dict_find(iter, KEY_COMMAND);
   if (cmd && strcmp(cmd->value->cstring, "speak_stop") == 0) return;
   if (cmd && strcmp(cmd->value->cstring, "listen_cancel") == 0) return;

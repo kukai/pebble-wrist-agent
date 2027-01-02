@@ -413,7 +413,8 @@ SLOT（3.4）のレイヤーを使い回し、タイトルに項目の名前、�
   "KEY_LISTEN":          18,
   "KEY_HEARD":           19,
   "KEY_APPS":            20,
-  "KEY_APP_STATUS":      21
+  "KEY_APP_STATUS":      21,
+  "KEY_TOOL_RESULT":     22
 }
 ```
 
@@ -439,8 +440,9 @@ Phone → Watch: { KEY_STATUS: "reset_ok" }          （届いてからウォッ
 Phone → Watch: { KEY_STATUS: "error:<詳細>" }
 Phone → Watch: { KEY_STATUS: "key_saved" }
 
-Phone → Watch: { KEY_TIMER_SET: <秒数:int>, KEY_TIMER_LABEL: "<ラベル|空文字>" }
-Phone → Watch: { KEY_STOPWATCH_START: 1, KEY_TIMER_LABEL: "<ラベル|空文字>" }
+Phone → Watch: { KEY_TIMER_SET: <秒数:int>, KEY_TIMER_LABEL: "<ラベル|空文字>", KEY_TOOL_RESULT: <番号:int> }
+Phone → Watch: { KEY_STOPWATCH_START: 1, KEY_TIMER_LABEL: "<ラベル|空文字>", KEY_TOOL_RESULT: <番号:int> }
+Watch → Phone: { KEY_TOOL_RESULT: "<番号>:ok:<秒>" | "<番号>:full" | "<番号>:fail" }  セットできたか（7.2）
 ```
 
 読み上げ（12 章）:
@@ -583,9 +585,15 @@ OpenAI function calling で宣言。天気・気温・降水・風に関する�
 | `set_timer` | `duration_seconds`（必須, integer）, `label`（任意） | `{ KEY_TIMER_SET, KEY_TIMER_LABEL }` をウォッチへ送信 |
 | `start_stopwatch` | `label`（任意） | `{ KEY_STOPWATCH_START: 1, KEY_TIMER_LABEL }` をウォッチへ送信 |
 
-- tool 結果は**ウォッチの ack を待たず楽観的に即時返却**する
-  （`{"status":"scheduled",...}` / `{"status":"started"}`）。Wakeup 予約失敗や
-  スロット満杯はウォッチ側のステータス行表示で通知され、LLM には伝わらない。
+- ウォッチの返事（`KEY_TOOL_RESULT`）を待ってから tool 結果を返す（ADR-057）。上限は 3 秒（`TOOL_RESULT_WAIT_MS`）。
+
+  | 返事 | tool 結果 |
+  |------|-----------|
+  | `ok` | `{"status":"scheduled","duration_seconds":<実際の秒数>}` / `{"status":"started"}` |
+  | `full`（すでに 1 件ある） | `{"error":"not_set","detail":"..."}`。今のものは変わらず、ウォッチでリセットが要ると伝えさせる |
+  | `fail`（Wakeup を予約できない） | 同上。セットできなかったと伝えさせる |
+  | 返事がない、送れない | 同上。確かめられなかったと伝えさせる |
+
 - `duration_seconds` が不正（0 以下・非数値）の場合は `{"error":"invalid_duration"}` を返す。
 - ウォッチ側の実処理（スロット作成・Wakeup 予約・HOME 復帰）は 4.2 / 6 章を参照。
 
