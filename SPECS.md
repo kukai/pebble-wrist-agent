@@ -27,8 +27,8 @@
   │ Dictation    │──KEY_QUERY───▶ │ handleQuery()        │
   │ Session      │                 │   ├── localStorage   │
   │              │◀──KEY_RESPONSE─│   └── OpenAI API     │
-  │ Ring Buffer  │◀──KEY_STATUS───│         ↕             │
-  │ (5 entries)  │──KEY_COMMAND──▶│   "reset"            │
+  │ History      │◀──KEY_STATUS───│         ↕             │
+  │ (20 entries) │──KEY_COMMAND──▶│   "reset"            │
   └──────────────┘                 └──────────────────────┘
          ▲                                   ▲
          │ Pebble app store / sideload       │ GitHub Pages
