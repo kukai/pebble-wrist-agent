@@ -63,7 +63,7 @@ settings again.
   UUIDs of the watch apps installed in the Pebble app, and which of them you chose are passed after `#`, which
   browsers do not send to the server.
 
-Your last 20 exchanges are saved in the app's storage on your phone, and the last 5 on the watch. To delete both, open
+Your last 20 exchanges are saved in the app's storage on your phone and on the watch. To delete both, open
 設定 (settings) in the watch app and choose 会話を消す.
 
 ## Known limitations
