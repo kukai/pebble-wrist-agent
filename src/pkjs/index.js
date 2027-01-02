@@ -26,6 +26,8 @@ var KEY_HEARD           = 19;   // phone -> watch: 聞き取った文
 // 別のアプリを開く（ADR-053）
 var KEY_APPS            = 20;   // phone -> watch: ホームに出すアプリの一覧（open_app.js の forWatch）。空なら行を出さない
 var KEY_APP_STATUS      = 21;   // phone -> watch: 開けなかったときに出す文
+// タイマー/SW をセットできたかの確認（ADR-057）
+var KEY_TOOL_RESULT     = 22;   // phone -> watch: 依頼の番号。watch -> phone: '<番号>:ok:<秒>' | '<番号>:full' | '<番号>:fail'
 
 // 音声合成は PKJS の中の awa-tts（ADR-044、SPECS.md 12 章）。オン・オフは設定ページ（既定はオン）。
 var SPEAK_SETTING = 'speak_enabled';  // '0' ならオフ。未設定はオン
@@ -95,7 +97,8 @@ function addToHistory(role, content, phase) {
   }
 }
 
-function sendWithRetry(dict, label) {
+// onFail は、送り直しても届かなかったときに呼ぶ（省ける）
+function sendWithRetry(dict, label, onFail) {
   Pebble.sendAppMessage(dict,
     function() { console.log('[WA] sent: ' + label); },
     function(e) {
@@ -103,7 +106,10 @@ function sendWithRetry(dict, label) {
       setTimeout(function() {
         Pebble.sendAppMessage(dict,
           function() { console.log('[WA] retry ok: ' + label); },
-          function(e2) { console.log('[WA] retry fail: ' + JSON.stringify(e2)); }
+          function(e2) {
+            console.log('[WA] retry fail: ' + JSON.stringify(e2));
+            if (onFail) onFail();
+          }
         );
       }, 500);
     }
@@ -560,8 +566,42 @@ function getWeather(args, cb) {
   });
 }
 
-// set_timer ツール本体。ウォッチに AppMessage を送り、ack は待たず楽観的に
-// tool 結果を返す（Wakeup 予約の失敗はウォッチ側ステータス表示で通知される）
+// ウォッチにタイマー/SW を頼み、セットできたかの返事を待つ（ADR-057）。
+// cb(state, 秒): state は 'ok' | 'full'（すでに 1 件ある） | 'fail'（予約できない） | 'none'（返事がない）
+var TOOL_RESULT_WAIT_MS = 3000;  // 送り直し（0.5 秒後に 1 回）より長くする
+var toolRequest = 0;
+var toolWaiting = {};            // 番号 -> 返事を受け取る関数
+
+function askWatch(dict, label, cb) {
+  var id = ++toolRequest;
+  var timer = setTimeout(function() { done('none'); }, TOOL_RESULT_WAIT_MS);
+  function done(state, seconds) {
+    if (!toolWaiting[id]) return;  // 遅れて届いた
+    delete toolWaiting[id];
+    clearTimeout(timer);
+    cb(state, seconds);
+  }
+  toolWaiting[id] = done;
+  dict[KEY_TOOL_RESULT] = id;
+  sendWithRetry(dict, label, function() { done('none'); });
+}
+
+function handleToolResult(text) {
+  var parts = String(text).split(':');
+  if (toolWaiting[parts[0]]) toolWaiting[parts[0]](parts[1], parseInt(parts[2], 10));
+}
+
+// セットできなかったときに、モデルへ返す理由。kind は 'timer' か 'stopwatch'
+function notSet(kind, state) {
+  var reason = {
+    full: 'The watch already has a ' + kind + ' and can hold only one. The existing one is unchanged. ' +
+      'Tell the user it was not set, and to reset the current one on the watch first.',
+    fail: 'The watch could not schedule it. Tell the user it was not set.',
+    none: 'The watch did not confirm. Tell the user you could not confirm it, and to check the watch.'
+  }[state];
+  return JSON.stringify({ error: 'not_set', detail: reason || state });
+}
+
 function setTimerOnWatch(args, cb) {
   var secs = parseInt(args.duration_seconds, 10);
   if (!secs || secs <= 0) {
@@ -571,17 +611,20 @@ function setTimerOnWatch(args, cb) {
   var dict = {};
   dict[KEY_TIMER_SET] = secs;
   dict[KEY_TIMER_LABEL] = args.label ? String(args.label) : '';
-  sendWithRetry(dict, 'timer_set');
-  cb(JSON.stringify({ status: 'scheduled', duration_seconds: secs }));
+  askWatch(dict, 'timer_set', function(state, actual) {
+    // 30 秒より短い依頼は、ウォッチが 30 秒に延ばす。実際の長さを返す
+    cb(state === 'ok' ? JSON.stringify({ status: 'scheduled', duration_seconds: actual || secs })
+                      : notSet('timer', state));
+  });
 }
 
-// start_stopwatch ツール本体。同じく楽観的に即時返却する
 function startStopwatchOnWatch(args, cb) {
   var dict = {};
   dict[KEY_STOPWATCH_START] = 1;
   dict[KEY_TIMER_LABEL] = args.label ? String(args.label) : '';
-  sendWithRetry(dict, 'stopwatch_start');
-  cb(JSON.stringify({ status: 'started' }));
+  askWatch(dict, 'stopwatch_start', function(state) {
+    cb(state === 'ok' ? JSON.stringify({ status: 'started' }) : notSet('stopwatch', state));
+  });
 }
 
 // モデルが頼んだツールをすべて実行し、結果を添えて再問い合わせする
@@ -831,6 +874,7 @@ Pebble.addEventListener('appmessage', function(e) {
   var speak   = payloadValue(payload, KEY_SPEAK, 'KEY_SPEAK');
   var credit  = payloadValue(payload, KEY_PCM_CREDIT, 'KEY_PCM_CREDIT');
   var rx      = payloadValue(payload, KEY_PCM_RX, 'KEY_PCM_RX');
+  var toolResult = payloadValue(payload, KEY_TOOL_RESULT, 'KEY_TOOL_RESULT');
 
   if (speak !== undefined) {
     handleSpeak(speak, payloadValue(payload, KEY_PCM_CHUNK_MAX, 'KEY_PCM_CHUNK_MAX'), credit,
@@ -851,6 +895,8 @@ Pebble.addEventListener('appmessage', function(e) {
   if (command === 'listen_retry') listener.retry();
 
   if (/^open_app:/.test(command)) handleOpenApp(command.substring(9));
+
+  if (toolResult !== undefined) handleToolResult(toolResult);
 
   if (query !== undefined) {
     handleQuery(String(query));
