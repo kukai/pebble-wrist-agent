@@ -24,7 +24,7 @@ var KEY_STT             = 17;   // phone -> watch: 音声入力の方式。1 = �
 var KEY_LISTEN          = 18;   // phone -> watch: 'end'（話し終わり） | 'nospeech' | 'err:<理由>'
 var KEY_HEARD           = 19;   // phone -> watch: 聞き取った文
 // 別のアプリを開く（ADR-053）
-var KEY_APPS            = 20;   // phone -> watch: ホームに出すアプリの一覧（open_app.js の forWatch）。空なら行を出さない
+var KEY_APPS            = 20;   // phone -> watch: 機能の一覧に出すアプリ（open_app.js の forWatch）。空なら行を出さない
 var KEY_APP_STATUS      = 21;   // phone -> watch: 開けなかったときに出す文
 // タイマー/SW をセットできたかの確認（ADR-057）
 var KEY_TOOL_RESULT     = 22;   // phone -> watch: 依頼の番号。watch -> phone: '<番号>:ok:<秒>' | '<番号>:full' | '<番号>:fail'
@@ -36,7 +36,7 @@ var SPEAK_SETTING = 'speak_enabled';  // '0' ならオフ。未設定はオン
 var STT_SETTING = 'stt_own';          // '1' なら自前（gpt-transcribe）
 var STT_WORDS_SETTING = 'stt_words';
 
-// ホームから開く別のアプリ。設定ページで選んだ [[uuid, 名前], ...] の JSON
+// 機能の一覧から開く別のアプリ。設定ページで選んだ [[uuid, 名前], ...] の JSON
 var APPS_SETTING = 'open_apps';
 var APP_LIST_WAIT_MS = 3000;  // 設定ページを開く前に、アプリの一覧を待つ上限
 

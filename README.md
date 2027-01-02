@@ -39,9 +39,11 @@ OpenAI's `gpt-transcribe`, which uses the same API key (billed by audio length),
 recognize, one per line. This needs SDK 4.44 and watch firmware 4.44.3 or later.
 
 If you assign the app to a hold of the DOWN button in the watch's Quick Launch settings, it starts listening as
-soon as it opens. Opened any other way, it starts on the home menu.
+soon as it opens. Opened any other way, it starts on your conversation: SELECT
+talks, UP goes back to earlier answers, and DOWN past the last one opens the list of functions (weather, timer,
+stopwatch, settings). Hold SELECT to hear the answer on screen.
 
-To open other watch apps from the home menu, tick them in the settings (up to five). The list shows the apps
+To open other watch apps from that list, tick them in the settings (up to five). The list shows the apps
 installed in the Pebble app; it is passed to the settings page inside your phone and not sent anywhere. This needs
 Pebble app 2.0.0 or later and a connected phone. The first time, allow it in the notification and open the
 settings again.

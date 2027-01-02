@@ -1,11 +1,11 @@
-// ウォッチのホームから別のアプリを開く（ADR-053）。入っているアプリの一覧を読むのも、開くのも、
+// ウォッチの機能の一覧から別のアプリを開く（ADR-053）。入っているアプリの一覧を読むのも、開くのも、
 // Pebble アプリに入っている Watch State プラグインに頼む
 
 // Watch State プラグインの UUID。公式アプリのソース（coredevices/mobileapp の BuiltInPlugins.kt）にある値
 var WATCH_STATE = '00000000-0000-0000-0001-000000000007';
 var OWN_UUID = '7388c494-40c6-41fc-931a-f01c7b6d47e8';  // このアプリ（appinfo.json の uuid）
 
-var MAX = 5;             // ホームに出せる数。ウォッチ（APP_MAX）と設定ページも同じ
+var MAX = 5;             // 一覧に出せる数。ウォッチ（APP_MAX）と設定ページも同じ
 var ID_LENGTH = 8;       // ウォッチには UUID の先頭だけを渡す
 var NAME_MAX_BYTES = 30; // ウォッチに渡す名前。UTF-8 のバイト数
 
