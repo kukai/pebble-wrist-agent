@@ -173,7 +173,10 @@ static void feed(void *ctx) {
 
   if (!s_opened && s_source != SRC_NONE) {
     uint32_t need = pcm_player_bytes_per_sec(s_stats.format) * PCM_PLAYER_PREBUFFER_MS / 1000u;
-    if (s_count >= need || (s_input_done && s_count > 0)) {
+    // The phone sends a chunk only when all of it fits, and the end of a sentence makes a short
+    // chunk, so the ring can stop filling just below `need`. Nothing more comes until it is played.
+    bool full = s_source == SRC_REMOTE && ring_free() < s_cfg.chunk_max;
+    if (s_count >= need || full || (s_input_done && s_count > 0)) {
       if (!speaker_stream_open(s_stats.format, s_cfg.volume)) {
         s_stats.failed_open = true;
         pcm_player_stop();
